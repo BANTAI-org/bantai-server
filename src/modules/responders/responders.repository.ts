@@ -383,4 +383,15 @@ export class ResponderRepository {
       return true;
     });
   }
+
+  async findByEmail(
+    email: string,
+  ): Promise<{ id: string; account_status: AccountStatusEnum } | null> {
+    const sql = 'SELECT id, account_status FROM user_account WHERE email = $1';
+    const result = await this.db.query<{
+      id: string;
+      account_status: AccountStatusEnum;
+    }>(sql, [email]);
+    return result.rows[0] ? result.rows[0] : null;
+  }
 }
