@@ -62,7 +62,6 @@ import {
   RESET_SESSION_EXPIRED_MESSAGE,
 } from './util/otp-policey.util';
 import { AuthTokens } from '../auth/interfaces/auth-token.interface';
-import { AccountStatusEnum } from '../auth/enums/account-status.enum';
 
 /** No timer chosen -> a 12 h shift, so the geofenced "off duty" can never strand anyone. */
 const DEFAULT_SHIFT_MINUTES = 12 * 60;
@@ -608,18 +607,6 @@ export class ResponderService {
   async requestPasswordResetOtp(
     dto: PasswordResetIdentityDto,
   ): Promise<{ expiresIn: number; resendAfter: number }> {
-    if (dto.email) {
-      const foundUser = await this.responderRepository.findByEmail(dto.email);
-      if (!foundUser) {
-        throw new NotFoundException('User with this email does not exist');
-      } else if (
-        foundUser.account_status == AccountStatusEnum.DEACTIVATED ||
-        foundUser.account_status == AccountStatusEnum.PENDING_ACTIVATION
-      ) {
-        throw new BadRequestException('Account not activated');
-      }
-    }
-
     const identity = this.pickResetIdentity(dto);
     const responder = await this.findPasswordResetTarget(identity);
 
