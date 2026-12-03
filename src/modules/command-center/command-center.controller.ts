@@ -403,7 +403,9 @@ export class CommandCenterController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.SUPER)
   @ApiRoles(Role.SUPER)
-  async getAllCommandCenters(): Promise<CommandCenterEntity[]> {
+  async getAllCommandCenters(): Promise<
+    (CommandCenterEntity & { personnel_count: number })[]
+  > {
     const centers = await this.commandCenterService.getAll();
     if (!centers) {
       return [];

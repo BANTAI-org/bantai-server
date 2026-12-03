@@ -87,17 +87,31 @@ export class CommandCenterRepository {
 
   /**
    * Retrieves all command centers ordered by creation date (newest first).
+   * Includes the total number of active responders assigned to each center.
    *
-   * @returns An array of `CommandCenterEntity`.
+   * @returns An array of `CommandCenterEntity` with `personnel_count`.
    */
-  async viewAll(): Promise<CommandCenterEntity[]> {
+  async viewAll(): Promise<
+    (CommandCenterEntity & { personnel_count: number })[]
+  > {
     const sql = `
-      SELECT ${this.selectFields}
+      SELECT 
+        ${this.selectFields},
+        (
+          SELECT COUNT(*)::int
+          FROM user_account u
+          WHERE u.command_center_id = command_center.id
+            AND u.role = $1
+            AND u.deleted_at IS NULL
+        ) AS personnel_count
       FROM command_center
       ORDER BY created_at DESC;
     `;
 
-    const { rows } = await this.db.query<CommandCenterEntity>(sql);
+    const { rows } = await this.db.query<
+      CommandCenterEntity & { personnel_count: number }
+    >(sql, [Role.RESPONDER]);
+
     return rows;
   }
 

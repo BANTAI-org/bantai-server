@@ -314,11 +314,13 @@ export class CommandCenterService {
   }
 
   /**
-   * Retrieves all command centers.
+   * Retrieves all command centers along with their personnel counts.
    *
-   * @returns An array of `CommandCenterEntity`, or null if none exist.
+   * @returns An array of `CommandCenterEntity` including `personnel_count`, or null if none exist.
    */
-  async getAll(): Promise<CommandCenterEntity[] | null> {
+  async getAll(): Promise<
+    (CommandCenterEntity & { personnel_count: number })[] | null
+  > {
     try {
       return await this.commandCenterRepository.viewAll();
     } catch (error: unknown) {
