@@ -10,6 +10,7 @@ on:
 jobs:
   integration-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     services:
       postgres:
@@ -98,15 +99,25 @@ jobs:
 
           DEFAULT_ALERT_RADIUS_METERS=5000
           HEARTBEAT_TIMEOUT_SECONDS=3
+
           RESEND_API_KEY=re_test_key
+          BREVO_API_KEY=test_brevo_key
+          EMAIL_FROM=no-reply@bantai.test
+          SMTP_USER=test_smtp_user
+          SMTP_PASS=test_smtp_pass
+          EDGE_API_KEY=test_edge_key
 
           R2_ACCOUNT_ID=test_account_id
           R2_ACCESS_KEY_ID=test_access_key_id
           R2_SECRET_ACCESS_KEY=test_secret_access_key
-          R2_BUCKET_NAME=bantai-test
+          R2_BUCKET_EVIDENCES=bantai-evidences-test
           R2_ENDPOINT=https://test_account_id.r2.cloudflarestorage.com
           R2_PUBLIC_URL=https://cdn.test.local
           R2_REGION=auto
+
+          CLOUDFLARE_ACCOUNT_ID=test_cloudflare_account_id
+          CLOUDFLARE_REALTIME_APP_ID=test_realtime_app_id
+          CLOUDFLARE_REALTIME_API_TOKEN=test_realtime_api_token
 
           FCM_PROJECT_ID=bantai-test
           FCM_CLIENT_EMAIL=firebase-adminsdk-test@bantai-test.iam.gserviceaccount.com
@@ -117,4 +128,4 @@ jobs:
         run: npm run migrate:up:test
 
       - name: Run integration tests
-        run: npm run test:int
+        run: npm run test:int -- --forceExit
