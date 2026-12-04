@@ -172,7 +172,7 @@ export class AuthService {
       }
 
       if (user.deleted_at !== null) {
-        this.logger.warn(`Deactivated account tried to authenticate: ${email}`);
+        this.logger.warn(`Deleted account tried to authenticate: ${email}`);
         throw new UnauthorizedException('Invalid email or password.');
       }
 
@@ -189,6 +189,11 @@ export class AuthService {
       );
       if (!isPasswordValid) {
         this.logger.warn(`Invalid password for email: ${email}`);
+        throw new UnauthorizedException('Invalid email or password.');
+      }
+
+      if (user.account_status !== AccountStatusEnum.ACTIVE) {
+        this.logger.warn(`Non-active account tried to authenticate: ${email}`);
         throw new UnauthorizedException('Invalid email or password.');
       }
 

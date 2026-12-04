@@ -22,11 +22,14 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "cross-env NODE_OPTIONS=--experimental-vm-modules jest --config ./test/jest-e2e.json",
+    "test:int": "dotenv -e .env.test -- jest --config ./test/jest-int.json --runInBand",
     "check:migrations": "node -e \"const fs=require('fs'),path=require('path');let f=0;for(const n of fs.readdirSync('migrations').filter(x=>x.endsWith('.sql'))){const c=fs.readFileSync(path.join('migrations',n),'utf8');if(!/^-- Up Migration$/m.test(c)){console.error('\\x1b[31mMISSING -- Up Migration marker:\\x1b[0m',n);f=1;}}process.exit(f);\"",
     "migrate:create": "node-pg-migrate create -j sql",
     "migrate:up": "npm run check:migrations && dotenv -e .env -- node-pg-migrate up --no-single-transaction",
+    "migrate:up:test": "npm run check:migrations && dotenv -e .env.test -- node-pg-migrate up --no-single-transaction",
     "migrate:up:prod": "npm run check:migrations && node-pg-migrate up -m migrations --no-single-transaction",
     "migrate:down": "dotenv -e .env -- node-pg-migrate down",
+    "migrate:down:test": "dotenv -e .env.test -- node-pg-migrate down 999",
     "migrate:down:all": "dotenv -e .env -- node-pg-migrate down 999"
   },
   "dependencies": {

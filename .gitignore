@@ -69,3 +69,4 @@ mobile-swagger.json
 
 env-*.json
 env-admin-dashboard-swagger.json
+.env.test
