@@ -30,11 +30,11 @@ type IncidentCreatedPayload = Parameters<
 // Loosely typed mock signatures. `any` is intentional here: it lets
 // mockResolvedValue() / mockReturnValue() and toHaveBeenCalledWith()
 // accept any arguments.
-/* eslint-disable @typescript-eslint/no-explicit-any */
+
 type AsyncFn = (...args: any[]) => Promise<any>;
 type SyncFn = (...args: any[]) => void;
 type ChainFn = (...args: any[]) => any;
-/* eslint-enable @typescript-eslint/no-explicit-any */
+
 type AsyncMock = jest.Mock<AsyncFn>;
 type NextFn = (err?: Error) => void;
 

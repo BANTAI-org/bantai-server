@@ -1,0 +1,56 @@
+name: Backend Migrations
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bantaicc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/bantaicc_test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check migration markers
+        run: npm run check:migrations
+
+      - name: Run migrations up
+        run: npx node-pg-migrate up -m migrations --no-single-transaction
+
+      - name: Run migrations down (verify rollbacks)
+        run: npx node-pg-migrate down 999 -m migrations
+
+      - name: Run migrations up again (verify re-apply)
+        run: npx node-pg-migrate up -m migrations --no-single-transaction

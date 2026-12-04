@@ -10,7 +10,11 @@ import {
   queryRows,
   toPage,
 } from '../../common/utils/cursor-pagination-helper.util';
-import { ClipCountResponse, ClipGroup, ClipItem } from './interfaces/clips.types';
+import {
+  ClipCountResponse,
+  ClipGroup,
+  ClipItem,
+} from './interfaces/clips.types';
 
 interface ClipGroupRow extends Record<string, unknown> {
   incident_id: string;
