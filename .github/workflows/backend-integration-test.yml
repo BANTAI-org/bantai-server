@@ -111,6 +111,7 @@ jobs:
           R2_ACCESS_KEY_ID=test_access_key_id
           R2_SECRET_ACCESS_KEY=test_secret_access_key
           R2_BUCKET_EVIDENCES=bantai-evidences-test
+          R2_BUCKET_PROFILE_IMAGES=bantai-profile-images-test
           R2_ENDPOINT=https://test_account_id.r2.cloudflarestorage.com
           R2_PUBLIC_URL=https://cdn.test.local
           R2_REGION=auto
@@ -118,6 +119,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID=test_cloudflare_account_id
           CLOUDFLARE_REALTIME_APP_ID=test_realtime_app_id
           CLOUDFLARE_REALTIME_API_TOKEN=test_realtime_api_token
+
+          GOOGLE_CLIENT_ID_TEST=test_google_client_id.apps.googleusercontent.com
 
           FCM_PROJECT_ID=bantai-test
           FCM_CLIENT_EMAIL=firebase-adminsdk-test@bantai-test.iam.gserviceaccount.com

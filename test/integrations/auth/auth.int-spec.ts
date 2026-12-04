@@ -150,8 +150,9 @@ describe('AuthService - Manual Login (Integration)', () => {
   });
 
   afterAll(async () => {
-    // DatabaseService should end its pool in onModuleDestroy
-    await moduleRef.close();
+    // moduleRef is undefined if beforeAll failed to compile AppModule.
+    // DatabaseService should end its pool in onModuleDestroy.
+    await moduleRef?.close();
   });
 
   it('authenticates valid credentials and persists session/refresh token state', async () => {
