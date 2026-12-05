@@ -1,12 +1,17 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { IsEnum, IsNotEmpty, IsString } from 'class-validator'; // <-- ADD THIS
 
 export class JoinChannelDto {
   @ApiProperty({ example: 'JOY-0871' })
+  @IsString() // <-- ADD THIS
+  @IsNotEmpty() // <-- ADD THIS
   displayName!: string;
 }
 
 export class SendMessageDto {
   @ApiProperty({ example: 'I am approaching the scene.' })
+  @IsString() // <-- ADD THIS
+  @IsNotEmpty() // <-- ADD THIS
   content!: string;
 }
 
@@ -162,5 +167,6 @@ export class RequestMicDto {
     description:
       'Open Mic is strictly reserved for victims of a HAZARD (e.g., gun/blade) to allow hands-free communication.',
   })
+  @IsEnum(['PTT', 'OPEN_MIC']) // <-- ADD THIS
   mode!: 'PTT' | 'OPEN_MIC';
 }

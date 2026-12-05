@@ -171,8 +171,8 @@ export class CommsController {
 
   @Post(':channelId/radio/release')
   @HttpCode(HttpStatus.OK)
-  @Roles(Role.DRIVER, Role.RESPONDER)
-  @ApiRoles(Role.DRIVER, Role.RESPONDER)
+  @Roles(...ANY_USER)
+  @ApiRoles(...ANY_USER)
   @ApiOperation({ summary: 'Release the microphone' })
   @ApiParam({ name: 'channelId', description: 'Channel UUID', format: 'uuid' })
   @ApiBody({

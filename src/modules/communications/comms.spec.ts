@@ -17,7 +17,6 @@ import { CommsService } from './comms.service';
  * TYPES
  * ===================================================================== */
 
-// Derive dependency types from the real constructors (no import paths to guess)
 type ServiceDeps = ConstructorParameters<typeof CommsService>;
 type GatewayDeps = ConstructorParameters<typeof CommsGateway>;
 type GatewaySocket = Parameters<CommsGateway['handleConnection']>[0];
@@ -27,10 +26,6 @@ type IncidentCreatedPayload = Parameters<
   CommsService['handleIncidentCreated']
 >[0];
 
-// Loosely typed mock signatures. `any` is intentional here: it lets
-// mockResolvedValue() / mockReturnValue() and toHaveBeenCalledWith()
-// accept any arguments.
-
 type AsyncFn = (...args: any[]) => Promise<any>;
 type SyncFn = (...args: any[]) => void;
 type ChainFn = (...args: any[]) => any;
@@ -38,7 +33,6 @@ type ChainFn = (...args: any[]) => any;
 type AsyncMock = jest.Mock<AsyncFn>;
 type NextFn = (err?: Error) => void;
 
-// Local copy of the gateway's socket data (not exported by comms.gateway)
 interface TestSocketData {
   user?: { id: string; role: Role };
   channelId?: string;
@@ -61,7 +55,6 @@ interface MockServer {
   emit: jest.Mock<SyncFn>;
 }
 
-// Private/internal members of the gateway we need to touch in tests
 interface GatewayInternals {
   server: MockServer;
   handleHandshake: (socket: MockSocket, next: NextFn) => Promise<void>;
@@ -208,13 +201,15 @@ describe('CommsService', () => {
   });
 
   describe('handleIncidentCreated', () => {
-    test('should create channel, realtime meeting, and link them', async () => {
+    test('should create channel, auto-join victim, realtime meeting, and link them', async () => {
       const event = {
         incidentId: TEST_INCIDENT_ID,
         threatType: 'COLLISION',
+        driverId: TEST_USER_ID,
       } as unknown as IncidentCreatedPayload;
 
       mockRepo.createIncidentChannel.mockResolvedValue(TEST_CHANNEL_ID);
+      mockRepo.addParticipant.mockResolvedValue(undefined);
       mockRealtimeKit.createMeeting.mockResolvedValue('cf-meeting-123');
       mockRepo.updateCfMeetingId.mockResolvedValue(undefined);
 
@@ -224,11 +219,35 @@ describe('CommsService', () => {
         TEST_INCIDENT_ID,
         expect.stringContaining('Incident'),
       );
+      // Assert victim is auto-joined
+      expect(mockRepo.addParticipant).toHaveBeenCalledWith(
+        TEST_CHANNEL_ID,
+        TEST_USER_ID,
+        CommParticipantRole.PEER,
+      );
       expect(mockRealtimeKit.createMeeting).toHaveBeenCalled();
       expect(mockRepo.updateCfMeetingId).toHaveBeenCalledWith(
         TEST_CHANNEL_ID,
         'cf-meeting-123',
       );
+    });
+
+    test('should not auto-join if driverId is missing (CENTER_MANUAL)', async () => {
+      const event = {
+        incidentId: TEST_INCIDENT_ID,
+        threatType: 'COLLISION',
+        driverId: null,
+      } as unknown as IncidentCreatedPayload;
+
+      mockRepo.createIncidentChannel.mockResolvedValue(TEST_CHANNEL_ID);
+      mockRealtimeKit.createMeeting.mockResolvedValue('cf-meeting-123');
+      mockRepo.updateCfMeetingId.mockResolvedValue(undefined);
+
+      await service.handleIncidentCreated(event);
+
+      expect(mockRepo.createIncidentChannel).toHaveBeenCalled();
+      expect(mockRepo.addParticipant).not.toHaveBeenCalled();
+      expect(mockRealtimeKit.createMeeting).toHaveBeenCalled();
     });
   });
 
@@ -690,8 +709,6 @@ describe('CommsGateway - WebSocket Auth & Events', () => {
       mockRepo as unknown as GatewayDeps[2],
     );
 
-    // The @WebSocketServer() property is not injected outside of Nest,
-    // so attach the mock server manually.
     internals = gateway as unknown as GatewayInternals;
     internals.server = mockServer;
   });

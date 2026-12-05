@@ -3,25 +3,61 @@ import {
   ExecutionContext,
   Injectable,
   UnauthorizedException,
+  Logger,
 } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { FastifyRequest } from 'fastify';
 
+interface EdgeTokenPayload {
+  iss: string;
+  iat?: number;
+  exp?: number;
+}
+
 @Injectable()
 export class EdgeApiKeyGuard implements CanActivate {
-  constructor(private configService: ConfigService) {}
+  private readonly logger = new Logger(EdgeApiKeyGuard.name);
 
-  canActivate(context: ExecutionContext): boolean {
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+  ) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<FastifyRequest>();
+    const authHeader = request.headers.authorization;
 
-    // In Fastify, headers are lowercase
-    const apiKey = request.headers['x-edge-api-key'] as string;
-
-    const validKey = this.configService.getOrThrow<string>('EDGE_API_KEY');
-
-    if (!apiKey || apiKey !== validKey) {
-      throw new UnauthorizedException('Invalid Edge API Key');
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      throw new UnauthorizedException('Missing Edge Authorization Header');
     }
-    return true;
+
+    const token = authHeader.split(' ')[1];
+
+    // Read the public key and convert the literal '\n' strings to actual newlines
+    const publicKey = this.configService
+      .getOrThrow<string>('EDGE_PUBLIC_KEY')
+      .replace(/\\n/g, '\n');
+
+    try {
+      const payload = await this.jwtService.verifyAsync<EdgeTokenPayload>(
+        token,
+        {
+          publicKey,
+          algorithms: ['RS256'],
+        },
+      );
+
+      if (payload.iss !== 'yolo-container') {
+        throw new UnauthorizedException('Invalid Token Issuer');
+      }
+
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Edge JWT Verification Failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
+      throw new UnauthorizedException('Invalid or expired Edge Token');
+    }
   }
 }

@@ -6,11 +6,12 @@ import {
 import { ConfigService } from '@nestjs/config';
 
 /**
- * Standard wrapper for all Cloudflare API responses to ensure type safety.
+ * UPDATED: Cloudflare RealtimeKit returns the payload inside a "data" key,
+ * not a "result" key.
  */
 interface CloudflareApiResponse<T> {
   success: boolean;
-  result: T;
+  data: T;
   errors: unknown[];
   messages: unknown[];
 }
@@ -34,18 +35,12 @@ export class RealtimeKitService {
       'CLOUDFLARE_REALTIME_API_TOKEN',
     );
 
-    // Cloudflare RealtimeKit Base API URL
     this.baseUrl = `https://api.cloudflare.com/client/v4/accounts/${this.accountId}/realtime/kit/${this.appId}`;
   }
 
-  /**
-   * @description
-   * Creates a new audio room (Meeting) in Cloudflare RealtimeKit.
-   *
-   * @param {string} title - The name of the room (e.g., "Incident 123 - Tactical").
-   * @returns {Promise<string>} The unique Cloudflare Meeting ID.
-   */
   async createMeeting(title: string): Promise<string> {
+    this.logger.log(`Creating Cloudflare meeting: ${title}`);
+
     const response = await fetch(`${this.baseUrl}/meetings`, {
       method: 'POST',
       headers: {
@@ -55,30 +50,34 @@ export class RealtimeKitService {
       body: JSON.stringify({ title }),
     });
 
-    // Safely cast the response to our expected structure
-    const data = (await response.json()) as CloudflareApiResponse<{
+    const json = (await response.json()) as CloudflareApiResponse<{
       id: string;
     }>;
 
-    if (!response.ok || !data.success) {
-      this.logger.error('Failed to create RealtimeKit meeting', data);
+    if (!response.ok || !json.success) {
+      this.logger.error(
+        '🔴 CLOUDFLARE API ERROR:',
+        JSON.stringify(json, null, 2),
+      );
       throw new InternalServerErrorException(
         'Failed to initialize voice channel',
       );
     }
 
-    return data.result.id;
+    // UPDATED: Accessing json.data.id
+    if (!json.data || !json.data.id) {
+      this.logger.error(
+        '🔴 CLOUDFLARE RETURNED INVALID FORMAT:',
+        JSON.stringify(json, null, 2),
+      );
+      throw new InternalServerErrorException(
+        'Invalid Cloudflare response format',
+      );
+    }
+
+    return json.data.id;
   }
 
-  /**
-   * @description
-   * Adds a participant to a meeting and generates their unique Auth Token.
-   *
-   * @param {string} meetingId - The Cloudflare Meeting ID (our comm_channel.id).
-   * @param {string} userId - The internal UUID of the user joining.
-   * @param {string} userName - The user's callsign or name (e.g., "JOY-0871").
-   * @returns {Promise<string>} The RealtimeKit auth token (JWT).
-   */
   async generateParticipantToken(
     meetingId: string,
     userId: string,
@@ -100,30 +99,30 @@ export class RealtimeKitService {
       },
     );
 
-    // Safely cast the response to our expected structure
-    const data = (await response.json()) as CloudflareApiResponse<{
+    const json = (await response.json()) as CloudflareApiResponse<{
       token: string;
     }>;
 
-    if (!response.ok || !data.success) {
+    if (!response.ok || !json.success) {
       this.logger.error(
-        `Failed to add participant ${userId} to meeting ${meetingId}`,
-        data,
+        `🔴 CLOUDFLARE TOKEN ERROR for ${userId}:`,
+        JSON.stringify(json, null, 2),
       );
       throw new InternalServerErrorException('Failed to join voice channel');
     }
 
-    return data.result.token;
+    // UPDATED: Accessing json.data.token
+    if (!json.data || !json.data.token) {
+      this.logger.error(
+        `🔴 CLOUDFLARE RETURNED INVALID TOKEN FORMAT:`,
+        JSON.stringify(json, null, 2),
+      );
+      throw new InternalServerErrorException('Invalid Cloudflare token format');
+    }
+
+    return json.data.token;
   }
 
-  /**
-   * @description
-   * Removes a participant from a meeting.
-   *
-   * @param {string} meetingId - The Cloudflare Meeting ID.
-   * @param {string} participantId - The Cloudflare participant ID.
-   * @returns {Promise<void>}
-   */
   async removeParticipant(
     meetingId: string,
     participantId: string,
@@ -139,9 +138,7 @@ export class RealtimeKitService {
     );
 
     if (!response.ok) {
-      this.logger.warn(
-        `Failed to remove participant ${participantId} from meeting ${meetingId}`,
-      );
+      this.logger.warn(`Failed to remove participant ${participantId}`);
     }
   }
 }

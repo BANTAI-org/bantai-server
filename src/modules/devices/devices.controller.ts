@@ -7,6 +7,8 @@ import {
   ParseEnumPipe,
   ParseUUIDPipe,
   UseGuards,
+  NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { DevicesService } from './devices.service';
 import { CreateDeviceDto } from './dto/devices.dto';
@@ -42,10 +44,14 @@ export class DevicesController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.SUPER)
   @ApiRoles(Role.ADMIN, Role.SUPER)
-  async registerDevice(@Body() createDeviceDto: CreateDeviceDto) {
+  async registerDevice(
+    @Body() createDeviceDto: CreateDeviceDto,
+    @CurrentUser('sub') userId: string,
+  ) {
     return this.devicesService.registerDevice({
       hardwareSerial: createDeviceDto.hardwareSerial,
-      registeredBy: createDeviceDto.registeredBy ?? null,
+      // Fallback to the authenticated user if not explicitly provided
+      registeredBy: createDeviceDto.registeredBy ?? userId,
     });
   }
 
@@ -57,25 +63,28 @@ export class DevicesController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.RESPONDER, Role.DRIVER)
   @ApiRoles(Role.ADMIN, Role.RESPONDER, Role.DRIVER)
-  async pairDevice(@Body() pairDeviceDto: PairDeviceDto) {
+  async pairDevice(
+    @Body() pairDeviceDto: PairDeviceDto,
+    @CurrentUser('sub') userId: string,
+    @CurrentUser('role') role: Role,
+  ) {
+    // SECURITY: Drivers can only pair devices to THEMSELVES.
+    // Admins/Responders can pair a device to a specific driver.
+    const targetDriverId =
+      role === Role.DRIVER ? userId : pairDeviceDto.driverId;
+
+    if (!targetDriverId) {
+      throw new ForbiddenException('Driver ID is required');
+    }
+
     return this.devicesService.pairDevice({
       deviceId: pairDeviceDto.deviceId,
       hardwareSerial: pairDeviceDto.hardwareSerial,
-      driverId: pairDeviceDto.driverId,
+      driverId: targetDriverId,
+      pairedBy: userId, // Audit: track who actually clicked the button
     });
   }
 
-  /**
-   * The device currently associated with the authenticated driver.
-   *
-   * Returns the paired device, or a reported-lost device if the driver has no
-   * working replacement. Returns `null` (200 with null body) when the driver
-   * has never paired a device — that is a normal state the client renders as
-   * the setup screen, not an error.
-   *
-   * MUST be declared before `@Get(':deviceId')`; otherwise "me" would be
-   * parsed as a UUID and rejected by ParseUUIDPipe.
-   */
   @Get('me')
   @ApiOperation({ summary: "Get the current driver's connected device" })
   @ApiResponse({
@@ -112,61 +121,33 @@ export class DevicesController {
   @Post(':deviceId/unpair')
   @ApiOperation({ summary: 'Unpair a device' })
   @ApiParam({ name: 'deviceId', description: 'Device UUID' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        unpairedBy: {
-          type: 'string',
-          format: 'uuid',
-          description: 'UUID of the user recording the unpair action',
-          example: '3fa85f64-5717-4562-b3fc-2c963f66afa6',
-        },
-      },
-    },
-  })
   @ApiResponse({ status: 201, description: 'Device unpaired' })
   @ApiResponse({ status: 400, description: 'Invalid device ID' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.RESPONDER)
   @ApiRoles(Role.ADMIN, Role.RESPONDER)
   async unpairDevice(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
-    @Body('unpairedBy', ParseUUIDPipe)
-    unpairedBy?: string,
+    @Param('deviceId', ParseUUIDPipe) deviceId: string,
+    @CurrentUser('sub') userId: string,
   ) {
-    return this.devicesService.unpairDevice(deviceId, unpairedBy);
+    // SECURITY: unpairedBy comes from JWT, not body
+    return this.devicesService.unpairDevice(deviceId, userId);
   }
 
   @Post(':deviceId/report-lost')
   @ApiOperation({ summary: 'Report a device as lost' })
   @ApiParam({ name: 'deviceId', description: 'Device UUID' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        reportedBy: {
-          type: 'string',
-          format: 'uuid',
-          description: 'UUID of the user reporting the device as lost',
-          example: '3fa85f64-5717-4562-b3fc-2c963f66afa6',
-        },
-      },
-    },
-  })
   @ApiResponse({ status: 201, description: 'Device reported lost' })
   @ApiResponse({ status: 400, description: 'Invalid device ID' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.RESPONDER)
   @ApiRoles(Role.ADMIN, Role.RESPONDER)
   async reportLostDevice(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
-    @Body('reportedBy', ParseUUIDPipe)
-    reportedBy?: string,
+    @Param('deviceId', ParseUUIDPipe) deviceId: string,
+    @CurrentUser('sub') userId: string,
   ) {
-    return this.devicesService.reportLost(deviceId, reportedBy);
+    // SECURITY: reportedBy comes from JWT, not body
+    return this.devicesService.reportLost(deviceId, userId);
   }
 
   @Post(':deviceId/decommission')
@@ -177,10 +158,7 @@ export class DevicesController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.SUPER)
   @ApiRoles(Role.ADMIN, Role.SUPER)
-  async decommissionDevice(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
-  ) {
+  async decommissionDevice(@Param('deviceId', ParseUUIDPipe) deviceId: string) {
     return this.devicesService.decommissionDevice(deviceId);
   }
 
@@ -192,13 +170,10 @@ export class DevicesController {
   @ApiResponse({ status: 404, description: 'Device not found' })
   @Roles(Role.ADMIN, Role.RESPONDER, Role.DRIVER)
   @ApiRoles(Role.ADMIN, Role.RESPONDER, Role.DRIVER)
-  async getDevice(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
-  ) {
+  async getDevice(@Param('deviceId', ParseUUIDPipe) deviceId: string) {
     const device = await this.devicesService.getDeviceById(deviceId);
     if (!device) {
-      throw new Error(`Device not found`);
+      throw new NotFoundException(`Device not found`); // FIXED: 500 -> 404
     }
     return device;
   }
@@ -212,8 +187,7 @@ export class DevicesController {
   @Roles(Role.ADMIN, Role.SUPER)
   @ApiRoles(Role.ADMIN, Role.SUPER)
   async getDevicesByStatus(
-    @Param('status', new ParseEnumPipe(DeviceStatus))
-    status: DeviceStatus,
+    @Param('status', new ParseEnumPipe(DeviceStatus)) status: DeviceStatus,
   ) {
     return this.devicesService.getDevicesByStatus(status);
   }
@@ -227,9 +201,14 @@ export class DevicesController {
   @Roles(Role.ADMIN, Role.DRIVER)
   @ApiRoles(Role.ADMIN, Role.DRIVER)
   async getDevicesByDriver(
-    @Param('driverId', ParseUUIDPipe)
-    driverId: string,
+    @Param('driverId', ParseUUIDPipe) driverId: string,
+    @CurrentUser('sub') userId: string,
+    @CurrentUser('role') role: Role,
   ) {
+    // SECURITY: Drivers can only see their own devices
+    if (role === Role.DRIVER && driverId !== userId) {
+      throw new ForbiddenException('You can only view your own devices');
+    }
     return this.devicesService.getDevicesByDriver(driverId);
   }
 
@@ -242,8 +221,7 @@ export class DevicesController {
   @Roles(Role.DRIVER)
   @ApiRoles(Role.DRIVER)
   async updateDeviceHeartbeat(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
+    @Param('deviceId', ParseUUIDPipe) deviceId: string,
   ) {
     return this.devicesService.updateHeartbeat(deviceId);
   }
@@ -257,8 +235,7 @@ export class DevicesController {
   @Roles(Role.ADMIN, Role.SUPER)
   @ApiRoles(Role.ADMIN, Role.SUPER)
   async getDevicePairingHistory(
-    @Param('deviceId', ParseUUIDPipe)
-    deviceId: string,
+    @Param('deviceId', ParseUUIDPipe) deviceId: string,
   ) {
     return this.devicesService.getDevicePairingHistory(deviceId);
   }

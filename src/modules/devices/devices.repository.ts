@@ -147,6 +147,14 @@ export class DevicesRepository {
     }
 
     return this.db.withTransaction(async (client) => {
+      // SECURITY/LOGIC: If the driver already has a paired device, unpair it first.
+      await client.query(
+        `UPDATE device
+         SET status = 'inventory', driver_id = NULL, paired_at = NULL, unpaired_at = NOW()
+         WHERE driver_id = $1 AND status = 'paired'`,
+        [driverId],
+      );
+
       const updateDeviceSql = `
         UPDATE device
         SET status = $1,

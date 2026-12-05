@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ForbiddenException,
+  Logger,
 } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { CommsRepository } from './comms.repository';
@@ -20,6 +21,8 @@ import {
 
 @Injectable()
 export class CommsService {
+  private readonly logger = new Logger(CommsService.name);
+
   constructor(
     private readonly repo: CommsRepository,
     private readonly realtimeKit: RealtimeKitService,
@@ -30,17 +33,54 @@ export class CommsService {
   async handleIncidentCreated(event: IncidentCreatedEvent): Promise<void> {
     const channelName = `Incident ${event.incidentId.substring(0, 8)} - ${event.threatType}`;
 
-    // 1. Create in Postgres
-    const channelId = await this.repo.createIncidentChannel(
-      event.incidentId,
-      channelName,
+    this.logger.log(
+      `[Comms] Received CREATED event for incident ${event.incidentId}. Creating channel...`,
     );
 
-    // 2. Create in Cloudflare
-    const cfMeetingId = await this.realtimeKit.createMeeting(channelName);
+    try {
+      // 1. Create in Postgres
+      const channelId = await this.repo.createIncidentChannel(
+        event.incidentId,
+        channelName,
+      );
+      this.logger.log(
+        `[Comms] Postgres channel created successfully: ${channelId}`,
+      );
 
-    // 3. Save the CF ID to Postgres
-    await this.repo.updateCfMeetingId(channelId, cfMeetingId);
+      // 2. Auto-join the victim to the roster immediately
+      if (event.driverId) {
+        await this.repo.addParticipant(
+          channelId,
+          event.driverId,
+          CommParticipantRole.PEER,
+        );
+        this.logger.log(
+          `[Comms] Auto-added victim ${event.driverId} to channel roster.`,
+        );
+      }
+
+      // 3. Create in Cloudflare
+      this.logger.log(
+        `[Comms] Requesting Cloudflare RealtimeKit meeting for: ${channelName}`,
+      );
+      const cfMeetingId = await this.realtimeKit.createMeeting(channelName);
+      this.logger.log(
+        `[Comms] Cloudflare meeting created successfully: ${cfMeetingId}`,
+      );
+
+      // 4. Save the CF ID to Postgres
+      await this.repo.updateCfMeetingId(channelId, cfMeetingId);
+      this.logger.log(
+        `[Comms] Saved Cloudflare ID to Postgres for channel: ${channelId}`,
+      );
+    } catch (error) {
+      // Catch the error so it doesn't crash the event emitter
+      this.logger.error(
+        `[Comms] CRITICAL: Failed to initialize voice channel for incident ${event.incidentId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      // We do NOT throw here. The incident was already created successfully in the DB.
+    }
   }
 
   async getActiveChannel(
@@ -60,7 +100,6 @@ export class CommsService {
       throw new NotFoundException('No active comms channel for this incident');
     }
 
-    // Security Gate: Enforce Command Center boundaries for Admins
     if (userRole === Role.ADMIN) {
       const isAuthorized = await this.repo.isAdminAuthorizedForIncident(
         incidentId,
@@ -81,9 +120,9 @@ export class CommsService {
       commsRole = CommParticipantRole.OBSERVER;
     }
 
+    // Safe to call even if they were already auto-added (uses ON CONFLICT DO UPDATE)
     await this.repo.addParticipant(channel.id, userId, commsRole);
 
-    // Use the CF meeting ID saved from the incident creation hook
     if (!channel.cf_meeting_id) {
       throw new NotFoundException('Voice channel not initialized');
     }
@@ -165,7 +204,6 @@ export class CommsService {
       userRole === Role.ADMIN ||
       userRole === Role.SUPER;
 
-    // Safety Gate: Open Mic is strictly reserved for victims of HAZARD incidents.
     if (
       mode === 'OPEN_MIC' &&
       (!isVictim || incident.threat_category !== 'HAZARD')
@@ -175,7 +213,6 @@ export class CommsService {
       );
     }
 
-    // Priority Logic: Victim (200) > Responder (100) > Peer (10)
     let priority = 10;
     if (isVictim) {
       priority = 200;

@@ -58,7 +58,13 @@ pids
 *.pid
 *.seed
 *.pid.lock
+*.pem
 
+gen-keys.js
+gen-prod-keys.js
+generate-token.js
+setup-edge.js
+test-edge.js
 # Diagnostic reports (https://nodejs.org/api/report.html)
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
