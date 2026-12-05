@@ -117,7 +117,7 @@
       "^.+\\.(t|j)s$": "ts-jest"
     },
     "transformIgnorePatterns": [
-      "node_modules/(?!(@nestjs/event-emitter)/)"
+      "node_modules/(?!(@nestjs/event-emitter|@nestjs/schedule)/)"
     ],
     "collectCoverageFrom": [
       "**/*.(t|j)s"
