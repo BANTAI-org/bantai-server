@@ -25,6 +25,7 @@ import { StorageModule } from '../modules/storage/s3.module';
 import { CommunicationsModule } from '../modules/communications/comms.module';
 import { NotificationsModule } from '../modules/notifications/notifications.module';
 import { RedisModule } from '../modules/redis/redis.module';
+import { ProfileChangeRequestModule } from '../modules/profile-change-request/profile-change-request.module';
 
 /**
  * Filters the generated Swagger document based on allowed roles.
@@ -142,6 +143,22 @@ async function generate(): Promise<void> {
     'Bantai Rider Comms API',
     [CommunicationsModule],
     ['DRIVER', 'public'],
+  );
+
+  await generateSwaggerDoc(
+    app,
+    'profile-change-request-for-responder.swagger.json',
+    'BANTAI Responder Profile Change Request API',
+    [ProfileChangeRequestModule],
+    ['RESPONDER'],
+  );
+
+  await generateSwaggerDoc(
+    app,
+    'profile-change-request-for-command-center.swagger.json',
+    'BANTAI Responder Profile Change Request API',
+    [ProfileChangeRequestModule],
+    ['SUPER', 'ADMIN'],
   );
 
   await generateSwaggerDoc(
