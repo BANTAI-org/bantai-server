@@ -21,6 +21,8 @@ import { S3Service } from './s3.service';
 import { ClipsService } from './clips.service';
 import { JwtGuard } from '../../common/guards/jwt.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { EdgeApiKeyGuard } from '../../common/guards/edge-api-key-guard';
+import { Public } from '../../common/decorators/public.decorator';
 import { Roles } from '../../common/decorators/role.decorator';
 import { ApiRoles } from '../../common/decorators/api-roles.decorator';
 import { Role } from '../../common/enums/role-enum';
@@ -33,6 +35,7 @@ import {
   SignPartsDto,
   CompleteMultipartDto,
 } from './dto/multipart-evidence.dto';
+import { EdgeUploadUrlDto } from './dto/edge-upload.dto';
 import { ClipCountResponseDto, ClipGroupWithUrlsDto } from './dto/clips.dto';
 import { CursorPageResponseDto } from '../incidents/dto/cursor-page-response.dto';
 
@@ -57,6 +60,10 @@ export class StorageController {
     private readonly clipsService: ClipsService,
     private readonly configService: ConfigService,
   ) {}
+
+  // =====================================================================
+  // USER UPLOADS (Authenticated via JWT)
+  // =====================================================================
 
   @Post('profile-image/upload-url')
   @Roles(Role.DRIVER, Role.RESPONDER, Role.ADMIN, Role.SUPER)
@@ -237,6 +244,10 @@ export class StorageController {
     return { objectKey: dto.key, success: true };
   }
 
+  // =====================================================================
+  // CLIPS GALLERY (Authenticated via JWT)
+  // =====================================================================
+
   @Get('clips/count')
   @Roles(Role.DRIVER)
   @ApiRoles(Role.DRIVER)
@@ -292,7 +303,6 @@ export class StorageController {
       limit: limit ? parseInt(limit, 10) : undefined,
       cursor,
     });
-    // Removed the `as unknown as` assertion. Structural typing handles it.
     return CursorPageResponseDto.from(page, (group) => group);
   }
 
@@ -331,5 +341,133 @@ export class StorageController {
       key,
     );
     return { downloadUrl: url };
+  }
+
+  // =====================================================================
+  // EDGE AI UPLOADS (Authenticated via RSA Token, NOT JWT)
+  // =====================================================================
+
+  /**
+   * @description Route endpoint for edge uploads, uses RSA not jwt.
+   */
+
+  @Post('edge/evidence/upload-url')
+  @Public()
+  @UseGuards(EdgeApiKeyGuard)
+  @ApiOperation({
+    summary:
+      'Edge Container: Get a presigned URL to upload a single evidence image',
+  })
+  @ApiBody({ type: EdgeUploadUrlDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Returns the upload URL and object key',
+  })
+  @ApiResponse({ status: 400, description: 'Invalid evidence image type' })
+  @ApiResponse({ status: 401, description: 'Unauthorized Edge Token' })
+  async getEdgeEvidenceUploadUrl(
+    @Body() dto: EdgeUploadUrlDto,
+  ): Promise<{ uploadUrl: string; objectKey: string }> {
+    const rawExtension = dto.contentType.split('/')[1]?.toLowerCase() || '';
+    const extension = rawExtension.split('+')[0];
+
+    if (!['jpg', 'jpeg', 'png', 'webp'].includes(extension)) {
+      throw new BadRequestException(
+        `Invalid image type. Allowed: jpg, jpeg, png, webp`,
+      );
+    }
+
+    const key = `unlinked/${dto.hardware_serial}/evidence_${Date.now()}.${extension}`;
+    const bucket = this.configService.getOrThrow<string>('R2_BUCKET_EVIDENCES');
+
+    const url = await this.s3Service.generatePresignedUploadUrl(
+      bucket,
+      key,
+      dto.contentType,
+      0, // File size not strictly required for PutObject
+    );
+    return { uploadUrl: url, objectKey: key };
+  }
+
+  @Post('edge/evidence/multipart/initiate')
+  @Public()
+  @UseGuards(EdgeApiKeyGuard)
+  @ApiOperation({
+    summary: 'Edge Container: Step 1 - Initiate multipart upload',
+  })
+  @ApiBody({ type: EdgeUploadUrlDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Returns the uploadId and objectKey',
+  })
+  @ApiResponse({ status: 400, description: 'Invalid upload request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized Edge Token' })
+  async initiateEdgeUpload(
+    @Body() dto: EdgeUploadUrlDto,
+  ): Promise<{ uploadId: string; objectKey: string }> {
+    const extension = dto.fileName.split('.').pop()?.toLowerCase() || 'mp4';
+    if (!ALLOWED_EVIDENCE_EXTENSIONS.includes(extension)) {
+      throw new BadRequestException(
+        `Invalid evidence file type. Allowed: ${ALLOWED_EVIDENCE_EXTENSIONS.join(', ')}`,
+      );
+    }
+
+    const key = `unlinked/${dto.hardware_serial}/evidence_${Date.now()}.${extension}`;
+    const bucket = this.configService.getOrThrow<string>('R2_BUCKET_EVIDENCES');
+
+    const uploadId = await this.s3Service.createMultipartUpload(
+      bucket,
+      key,
+      dto.contentType,
+    );
+    return { uploadId, objectKey: key };
+  }
+
+  @Post('edge/evidence/multipart/sign-parts')
+  @Public()
+  @UseGuards(EdgeApiKeyGuard)
+  @ApiOperation({ summary: 'Edge Container: Step 2 - Sign chunks' })
+  @ApiBody({ type: SignPartsDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Returns an array of part numbers and their presigned URLs',
+  })
+  @ApiResponse({ status: 400, description: 'Invalid multipart upload request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized Edge Token' })
+  async signEdgeParts(
+    @Body() dto: SignPartsDto,
+  ): Promise<{ urls: { partNumber: number; url: string }[] }> {
+    const bucket = this.configService.getOrThrow<string>('R2_BUCKET_EVIDENCES');
+    const urls = await this.s3Service.generatePresignedPartUrls(
+      bucket,
+      dto.key,
+      dto.uploadId,
+      dto.partNumbers,
+    );
+    return { urls };
+  }
+
+  @Post('edge/evidence/multipart/complete')
+  @Public()
+  @UseGuards(EdgeApiKeyGuard)
+  @ApiOperation({ summary: 'Edge Container: Step 3 - Complete upload' })
+  @ApiBody({ type: CompleteMultipartDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Successfully merged all chunks into one video file',
+  })
+  @ApiResponse({ status: 400, description: 'Invalid multipart upload request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized Edge Token' })
+  async completeEdgeUpload(
+    @Body() dto: CompleteMultipartDto,
+  ): Promise<{ objectKey: string; success: boolean }> {
+    const bucket = this.configService.getOrThrow<string>('R2_BUCKET_EVIDENCES');
+    await this.s3Service.completeMultipartUpload(
+      bucket,
+      dto.key,
+      dto.uploadId,
+      dto.parts,
+    );
+    return { objectKey: dto.key, success: true };
   }
 }

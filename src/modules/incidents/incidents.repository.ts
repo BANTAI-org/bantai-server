@@ -549,10 +549,15 @@ export class IncidentRepository {
   ): Promise<{ deviceId: string; driverId: string | null } | null> {
     const [row] = await queryRows<{ id: string; driver_id: string | null }>(
       this.db,
-      `SELECT id, driver_id 
-         FROM device 
-        WHERE (id::text = $1 OR hardware_serial = $1) 
-          AND status = 'paired'`,
+      `SELECT d.id, d.driver_id 
+         FROM device d
+         JOIN user_account u ON u.id = d.driver_id
+         JOIN d_profile p ON p.user_id = u.id
+        WHERE (d.id::text = $1 OR d.hardware_serial = $1) 
+          AND d.status = 'paired'
+          AND u.deleted_at IS NULL
+          AND u.account_status = 'active'
+          AND p.duty_status = 'on_duty'`,
       [identifier],
     );
 
