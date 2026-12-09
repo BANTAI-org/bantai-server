@@ -23,6 +23,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { ScheduleModule } from '@nestjs/schedule';
 import { ShiftModule } from './modules/shift/shift.module';
 import { ProfileChangeRequestModule } from './modules/profile-change-request/profile-change-request.module';
+import { SocialCommsModule } from './modules/social-comms/social-comms.module';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { ProfileChangeRequestModule } from './modules/profile-change-request/pro
     CommunicationsModule,
     NotificationsModule,
     ProfileChangeRequestModule,
+    SocialCommsModule,
     ScheduleModule.forRoot(),
     ShiftModule,
   ],
