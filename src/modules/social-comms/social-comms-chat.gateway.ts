@@ -12,6 +12,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { SocialMessageResponseDto } from './dto/social-comms.dto';
 import { SocialCommsEvents } from './social-comms-chat.service';
+import { SocialCommsChatRepository } from './social-comms-chat.repository'; // <-- IMPORT THIS
 
 const SocialRooms = {
   channel: (id: string) => `social:channel:${id}`,
@@ -23,7 +24,7 @@ interface SocketData {
 }
 
 @WebSocketGateway({
-  namespace: 'social-comms', // Completely isolated from 'comms'
+  namespace: 'social-comms',
   cors: { origin: process.env.WS_CORS_ORIGIN?.split(',') ?? false },
 })
 export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
@@ -35,24 +36,12 @@ export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
   constructor(
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
+    private readonly repo: SocialCommsChatRepository, // <-- INJECT REPO
   ) {}
 
   afterInit(server: Namespace): void {
-    // Authenticate the connection during the handshake
     server.use((socket, next) => {
-      this.authenticate(socket)
-        .then((userId) => {
-          const channelId = socket.handshake.query.channelId;
-
-          if (typeof channelId !== 'string' || !channelId) {
-            return next(new Error('channelId query parameter is required'));
-          }
-
-          (socket.data as SocketData).userId = userId;
-          (socket.data as SocketData).channelId = channelId;
-          next();
-        })
-        .catch(() => next(new Error('unauthorized')));
+      void this.handleHandshake(socket, next);
     });
     this.logger.log('Social Comms Gateway initialised');
   }
@@ -64,16 +53,12 @@ export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
       return;
     }
 
-    // Join the isolated room for this specific operator lounge
     void socket.join(SocialRooms.channel(data.channelId));
     this.logger.log(
       `User ${data.userId} joined social lounge socket: ${data.channelId}`,
     );
   }
 
-  /**
-   * Listens to the event emitted by the Service and broadcasts it to the room.
-   */
   @OnEvent(SocialCommsEvents.MESSAGE_NEW)
   handleNewMessage(payload: {
     channelId: string;
@@ -82,6 +67,41 @@ export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
     this.server
       .to(SocialRooms.channel(payload.channelId))
       .emit(SocialCommsEvents.MESSAGE_NEW, payload.message);
+  }
+
+  private async handleHandshake(
+    socket: Socket,
+    next: (err?: Error) => void,
+  ): Promise<void> {
+    try {
+      // 1. Authenticate the JWT
+      const userId = await this.authenticate(socket);
+
+      // 2. Validate the channelId
+      const channelId = socket.handshake.query.channelId;
+      if (typeof channelId !== 'string' || !channelId) {
+        throw new Error('channelId query parameter is required');
+      }
+
+      // 3. SECURITY CHECK: Verify the user is actually in the DB for this channel
+      const isParticipant = await this.repo.isParticipant(channelId, userId);
+      if (!isParticipant) {
+        throw new Error('User is not a registered participant');
+      }
+
+      // 4. Attach validated data to the socket
+      (socket.data as SocketData).userId = userId;
+      (socket.data as SocketData).channelId = channelId;
+
+      next();
+    } catch (error) {
+      this.logger.warn(
+        `Socket connection rejected: ${
+          error instanceof Error ? error.message : 'unknown error'
+        }`,
+      );
+      next(new Error('unauthorized'));
+    }
   }
 
   private async authenticate(socket: Socket): Promise<string> {
