@@ -119,6 +119,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID=test_cloudflare_account_id
           CLOUDFLARE_REALTIME_APP_ID=test_realtime_app_id
           CLOUDFLARE_REALTIME_API_TOKEN=test_realtime_api_token
+          CLOUDFLARE_SOCIAL_REALTIME_APP_ID=test_social_realtime_app_id
+          CLOUDFLARE_SOCIAL_REALTIME_API_TOKEN=test_social_realtime_api_token
 
           GOOGLE_CLIENT_ID_TEST=test_google_client_id.apps.googleusercontent.com
 
