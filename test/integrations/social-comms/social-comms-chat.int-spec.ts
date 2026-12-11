@@ -81,7 +81,7 @@ describe('SocialCommsChatService (integration)', () => {
           vehicle_model, vehicle_color, medical_conditions, data_sharing_consented_at
         ) VALUES (
           $1::uuid, $2, $3, 'ABC-1234', 'O+', '123 Test St', '1990-01-01',
-          '[]'::jsonb, 'N01-23-456789', '2030-01-01', 5,
+          '[]'::jsonb, 'A-MT', '2030-01-01', 5,
           'Honda Click', 'Black', 'None', now()
         )`,
         [user.id, operator, serviceId],
