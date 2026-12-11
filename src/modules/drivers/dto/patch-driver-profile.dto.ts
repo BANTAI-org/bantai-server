@@ -28,6 +28,7 @@ const NAME_REGEX = /^[\p{L}\s-]+$/u;
 const PH_MOBILE_REGEX = /^\+639\d{9}$/;
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const OTP_REGEX = /^\d{6}$/;
+const LTO_DL_CODE_REGEX = /^(A|A1|B|B1|B2|C|D|BE|CE)[- ](AT|MT)$/i;
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
@@ -235,6 +236,10 @@ export class PatchDriverProfileDto {
   @IsString()
   @MinLength(1)
   @MaxLength(50)
+  @Matches(LTO_DL_CODE_REGEX, {
+    message:
+      'license_number must be a valid LTO DL Code with transmission (e.g., A-MT, B1-AT, CE-MT).',
+  })
   license_number?: string;
 
   @ApiProperty({

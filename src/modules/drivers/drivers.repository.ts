@@ -197,7 +197,7 @@ export class DriverRepository {
       paramIndex.phone_verified_at === undefined
     ) {
       sets.push(
-        `"phone_verified_at" = CASE WHEN m_number IS DISTINCT FROM $${paramIndex.m_number} THEN NULL ELSE phone_verified_at END`,
+        `"phone_verified_at" = CASE WHEN m_number IS DISTINCT FROM $${paramIndex.m_number}::text THEN NULL ELSE phone_verified_at END`,
       );
     }
 
@@ -277,9 +277,14 @@ export class DriverRepository {
       if (value === undefined) continue;
 
       const isJson = column === 'emergency_contacts';
+      const columnCast = isJson
+        ? '::jsonb'
+        : column === 'm_number'
+          ? '::text'
+          : '';
       params.push(isJson ? JSON.stringify(value) : value);
       paramIndex[column] = params.length;
-      sets.push(`"${column}" = $${params.length}${isJson ? '::jsonb' : ''}`);
+      sets.push(`"${column}" = $${params.length}${columnCast}`);
     }
 
     return { sets, paramIndex };

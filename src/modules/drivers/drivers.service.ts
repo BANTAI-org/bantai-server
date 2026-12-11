@@ -101,12 +101,30 @@ export class DriverService {
     private readonly distanceService: DistanceService,
   ) {}
 
+  private isLegalAge(dateOfBirth: string): boolean {
+    const dob = new Date(dateOfBirth);
+    const today = new Date();
+    let age = today.getFullYear() - dob.getFullYear();
+    const monthDiff = today.getMonth() - dob.getMonth();
+
+    if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < dob.getDate())) {
+      age--;
+    }
+    return age >= 18;
+  }
+
   async createDriver(
     dto: CreateDriverDto,
     phoneVerifiedAt: Date,
   ): Promise<UserIdType> {
     if (!isPastDate(dto.date_of_birth)) {
       throw new BadRequestException('date_of_birth must be in the past');
+    }
+
+    if (!this.isLegalAge(dto.date_of_birth)) {
+      throw new BadRequestException(
+        'Driver must be at least 18 years old to register.',
+      );
     }
 
     if (
@@ -210,6 +228,13 @@ export class DriverService {
       !isPastDate(profilePatch.date_of_birth)
     ) {
       throw new BadRequestException('date_of_birth must be in the past');
+    }
+
+    if (
+      profilePatch.date_of_birth !== undefined &&
+      !this.isLegalAge(profilePatch.date_of_birth)
+    ) {
+      throw new BadRequestException('Driver must be at least 18 years old.');
     }
 
     if (profilePatch.service_provider === ServiceProviderEnum.INDEPENDENT) {
