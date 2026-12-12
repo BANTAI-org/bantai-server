@@ -12,16 +12,6 @@ import { IncidentSeverity } from './enums/incident-severity.enum';
 import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
 
-/**
- * Autonomous Peer Dispatch Engine.
- *
- * When an incident is created that is safe for riders to attend (ASSIST + MINOR
- * + CLEAR), this service notifies nearby on-duty peer drivers so they can
- * offer help before official responders arrive.
- *
- * Runs immediately on incident creation — no escalation, no timers. Peers
- * receive a single notification; the incident wave engine handles responders.
- */
 @Injectable()
 export class PeerDispatchService {
   private readonly logger = new Logger(PeerDispatchService.name);
@@ -33,14 +23,9 @@ export class PeerDispatchService {
     private readonly events: EventEmitter2,
   ) {}
 
-  /**
-   * Fires immediately when an incident is created.
-   * Only notifies peers if the incident is safe for them to attend.
-   */
   @OnEvent(IncidentEvents.CREATED)
   async dispatchPeers(event: IncidentCreatedEvent): Promise<void> {
     try {
-      // 1. Eligibility gate — only ASSIST + MINOR + CLEAR incidents are peer-eligible.
       const isEligible = isPeerHelpEligible({
         threat_type: event.threatType,
         threat_category: event.threatCategory,
@@ -58,7 +43,6 @@ export class PeerDispatchService {
         return;
       }
 
-      // 2. Spatial search — find nearby drivers within 3 km.
       const nearbyDrivers = await this.redis.findNearby(
         'driver',
         event.location,
@@ -73,8 +57,6 @@ export class PeerDispatchService {
         return;
       }
 
-      // 3. Verify against Postgres — only keep drivers who are actually
-      //    `on_duty` with an active, non-deleted account.
       const activeIds = await this.incidentRepository.filterOnDutyDrivers(
         nearbyDrivers.map((d) => d.user_id),
       );
@@ -90,13 +72,13 @@ export class PeerDispatchService {
         return;
       }
 
-      // 4. Persist the peer notifications (status = 'notified')
       await this.savePeerResponses(event.incidentId, verifiedDrivers);
 
-      // 5. Broadcast to the gateway → individual socket rooms
+      // 🚨 FIXED: Pass `incident: event` down to the gateway
       this.events.emit('peer.notified', {
         incidentId: event.incidentId,
         nearbyDrivers: verifiedDrivers,
+        incident: event,
       });
 
       this.logger.log(
@@ -110,10 +92,6 @@ export class PeerDispatchService {
     }
   }
 
-  /**
-   * Bulk inserts peer response records using UNNEST for a single round-trip.
-   * ON CONFLICT prevents duplicate rows if the same incident is re-dispatched.
-   */
   private async savePeerResponses(
     incidentId: string,
     nearbyDrivers: NearbyUser[],

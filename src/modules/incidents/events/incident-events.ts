@@ -8,6 +8,11 @@ import { ThreatCategory } from '../enums/threat-category.enum';
 import { ThreatLevel } from '../enums/threat-level.enum';
 import { ThreatType } from '../enums/threat-type.enum';
 import { TriggerSource } from '../enums/trigger-source.enum';
+import { DriverBrief } from '../interfaces/driver-brief.interface';
+import {
+  IncidentPeerBrief,
+  IncidentResponderBrief,
+} from '../interfaces/incident-participants.interface';
 
 export const IncidentEvents = {
   CREATED: 'incident.created',
@@ -17,7 +22,6 @@ export const IncidentEvents = {
   THREAT_LEVEL_CHANGED: 'incident.threat_level_changed',
   PEER_RESPONDED: 'incident.peer_responded',
   SEVERITY_CHANGED: 'incident.severity_changed',
-  /** Sent to ONE rider: stop heading to / leave the scene. */
   PEER_STAND_DOWN: 'incident.peer_stand_down',
   TRACKING_UPDATED: 'incident.tracking_updated',
 } as const;
@@ -30,64 +34,63 @@ export const Rooms = {
   user: (userId: string) => `user:${userId}`,
   role: (role: string) => `role:${role}`,
   commandCenter: (id: string) => `cc:${id}`,
-  /** Joined by whoever is offered or involved in an incident. */
   incident: (id: string) => `incident:${id}`,
 } as const;
 
-export interface IncidentCreatedEvent {
-  incidentId: string;
-  triggerSource: TriggerSource;
-  threatType: ThreatType;
-  threatCategory: ThreatCategory;
-  /** null = not provided, the database default (UNKNOWN) applies. */
-  severity: IncidentSeverity | null;
-  location: GeoPoint;
-  /** null only for a CENTER_MANUAL walk-in report. */
-  driverId: string | null;
-}
-
-interface IncidentEventBase {
+export interface IncidentBasePayload {
   incidentId: string;
   driverId: string | null;
   claimedById: string | null;
   updatedAt: string;
-}
 
-export interface IncidentStatusChangedEvent extends IncidentEventBase {
   status: IncidentStatus;
+  location: GeoPoint;
+  created_at: Date;
+  claimed_at: Date | null;
+  on_scene_at: Date | null;
+
+  driver: DriverBrief | null;
+  responder: IncidentResponderBrief | null;
+  peers: IncidentPeerBrief[];
 }
 
-export interface IncidentEscalatedEvent extends IncidentEventBase {
+export interface IncidentCreatedEvent extends IncidentBasePayload {
+  triggerSource: TriggerSource;
+  threatType: ThreatType;
+  threatCategory: ThreatCategory;
+  severity: IncidentSeverity | null;
+}
+
+// 🚨 Fixed ESLint error: Use `type` instead of an empty `interface`
+export type IncidentStatusChangedEvent = IncidentBasePayload;
+
+export interface IncidentVerifiedEvent extends IncidentBasePayload {
+  verifiedById: string;
+}
+
+export interface IncidentThreatLevelChangedEvent extends IncidentBasePayload {
+  threatLevel: ThreatLevel;
+}
+
+export interface IncidentSeverityChangedEvent extends IncidentBasePayload {
+  severity: IncidentSeverity;
+}
+
+export interface IncidentEscalatedEvent extends IncidentBasePayload {
   escalationId: string;
   commandCenterId: string;
   reason: EscalationReason;
 }
 
-export interface IncidentVerifiedEvent extends IncidentEventBase {
-  verifiedById: string;
-}
-
-export interface IncidentThreatLevelChangedEvent extends IncidentEventBase {
-  threatLevel: ThreatLevel;
-}
-
-export interface IncidentPeerRespondedEvent extends IncidentEventBase {
+// 🚨 Fixed TypeScript error: Renamed `status` to `peerStatus`
+export interface IncidentPeerRespondedEvent extends IncidentBasePayload {
   peerDriverId: string;
-  status: PeerResponseStatus;
+  peerStatus: PeerResponseStatus;
 }
 
-export interface IncidentSeverityChangedEvent extends IncidentEventBase {
-  severity: IncidentSeverity;
-}
-
-/** Why a peer who was heading to (or at) the scene is being told to stand down. */
 export type PeerStandDownReason =
   'severity_changed' | 'threat_level_changed' | 'incident_closed';
 
-/**
- * Deliberately NOT based on IncidentEventBase: it goes to a single peer, so it
- * carries no rider or claimant ids.
- */
 export interface IncidentPeerStandDownEvent {
   incidentId: string;
   peerDriverId: string;
@@ -105,10 +108,6 @@ export interface ReportStatusChangedEvent {
   updatedAt: string;
 }
 
-/**
- * Deliberately NOT based on IncidentEventBase: it always targets
- * Rooms.incident(incidentId), so it carries no audience-picking ids.
- */
 export interface IncidentTrackingUpdatedEvent {
   incidentId: string;
   responderId: string;

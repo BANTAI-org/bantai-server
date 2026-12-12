@@ -26,7 +26,7 @@ import {
   Rooms,
 } from './events/incident-events';
 import type { NearbyUser } from '../redis/redis.service';
-
+import type { WaveIssuedPayload } from '../wave-dispatch/wave-dispatch.service';
 export interface SocketUser {
   id: string;
   role: Role;
@@ -159,22 +159,23 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
   onPeerNotified(event: {
     incidentId: string;
     nearbyDrivers: NearbyUser[];
+    incident: IncidentCreatedEvent; // 🚨 Added this to pass the rich data
   }): void {
     for (const driver of event.nearbyDrivers) {
+      // 🚨 Spread the full incident payload + the specific peer distance
       this.emit([Rooms.user(driver.user_id)], 'incident.peer_nearby', {
-        incidentId: event.incidentId,
+        ...event.incident,
         distanceMeters: driver.distance_meters,
       });
+
+      void this.server
+        .in(Rooms.user(driver.user_id))
+        .socketsJoin(Rooms.incident(event.incidentId));
     }
   }
 
   @OnEvent('wave.issued')
-  onWaveIssued(event: {
-    incidentId: string;
-    waveId: string;
-    waveNumber: number;
-    responders: { user_id: string; distance_meters: number }[];
-  }): void {
+  onWaveIssued(event: WaveIssuedPayload): void {
     for (const responder of event.responders) {
       this.emit([Rooms.user(responder.user_id)], 'incident.wave_offer', {
         incidentId: event.incidentId,

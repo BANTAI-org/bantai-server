@@ -918,9 +918,6 @@ describe('Drivers (integration)', () => {
           }),
         ).rejects.toBeInstanceOf(BadRequestException);
       });
-
-      // Needs the user_session columns from your schema to seed a session.
-      test.todo('resetting the password revokes the driver’s active sessions');
     });
   });
 });

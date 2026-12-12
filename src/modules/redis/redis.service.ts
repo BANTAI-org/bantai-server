@@ -87,6 +87,24 @@ export class RedisService {
     return fix;
   }
 
+  /**
+   * 🚨 NEW METHOD: Batch-fetch live locations.
+   * One Redis round-trip regardless of input size.
+   * Missing / malformed entries map to `null` (never throw).
+   */
+  async getMany(userIds: string[]): Promise<Map<string, LiveLocation | null>> {
+    if (userIds.length === 0) return new Map();
+
+    const values = await this.redis.mget(userIds.map((id) => lastKey(id)));
+
+    const map = new Map<string, LiveLocation | null>();
+    userIds.forEach((id, i) => {
+      const raw = values[i];
+      map.set(id, raw === null || raw === undefined ? null : parseFix(raw));
+    });
+    return map;
+  }
+
   /** Stop tracking (e.g. a responder going off duty, or logout). */
   async remove(userId: string, role: TrackedRole): Promise<void> {
     const results = await this.redis

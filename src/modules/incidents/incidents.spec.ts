@@ -5,7 +5,7 @@
  * - SlaSweeperService: orphaned + stalled-claim escalation
  * - PeerDispatchService: eligibility gate, spatial search, verification, persistence
  * - TrackingService: snapshot computation, claimant map, GPS ping handling
- * - IncidentGateway: room routing, auth middleware, connection handling
+ * - IncidentGateway: room routing, auth middleware, connection handling, rich payloads
  * - IncidentReportController: actor building and service delegation
  */
 
@@ -34,6 +34,8 @@ import { IncidentStatus } from './enums/incident-status.enum';
 import { IncidentSeverity } from './enums/incident-severity.enum';
 import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
+import { ThreatType } from './enums/threat-type.enum';
+import { TriggerSource } from './enums/trigger-source.enum';
 import { IncidentEvents, ReportEvents, Rooms } from './events/incident-events';
 import type {
   IncidentCreatedEvent,
@@ -49,6 +51,7 @@ import type { UpdateReportDraftDto } from './dto/report-draft.dto';
 import type { SubmitIncidentReportDto } from './dto/submit-incident-report.dto';
 import type { ListIncidentReportsQueryDto } from './dto/list-incident-report-query.dto';
 import type { IncidentReportSummaryQueryDto } from './dto/incident-report-summary.dto';
+import type { NearbyUser } from '../redis/redis.service';
 
 /* =====================================================================
  * MODULE MOCKS (hoisted above the imports at runtime)
@@ -87,6 +90,32 @@ const DRIVER_ID = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const RESPONDER_ID = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 const CC_ID = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
 const REPORT_ID = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+
+/**
+ * Creates a fully-typed, rich IncidentCreatedEvent for testing.
+ * Prevents having to manually type all fields in every test case.
+ */
+const makeRichEvent = (
+  overrides: Partial<IncidentCreatedEvent> = {},
+): IncidentCreatedEvent => ({
+  incidentId: INCIDENT_ID,
+  driverId: DRIVER_ID,
+  claimedById: null,
+  updatedAt: new Date().toISOString(),
+  status: IncidentStatus.DISPATCHING,
+  location: { latitude: 14.6, longitude: 121.0 },
+  created_at: new Date(),
+  claimed_at: null,
+  on_scene_at: null,
+  driver: null,
+  responder: null,
+  peers: [],
+  triggerSource: TriggerSource.MANUAL_SOS,
+  threatType: ThreatType.OTHER,
+  threatCategory: ThreatCategory.ASSIST,
+  severity: IncidentSeverity.MINOR,
+  ...overrides,
+});
 
 beforeEach(() => {
   jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
@@ -231,13 +260,14 @@ describe('SlaSweeperService', () => {
 
 describe('PeerDispatchService', () => {
   const location = { latitude: 14.6, longitude: 121.0 };
-  const event = {
-    incidentId: INCIDENT_ID,
-    threatType: 'whatever',
+
+  // 🚨 FIX: Use the rich event factory
+  const event = makeRichEvent({
+    threatType: ThreatType.OTHER,
     threatCategory: ThreatCategory.ASSIST,
     severity: undefined,
     location,
-  } as unknown as IncidentCreatedEvent;
+  });
 
   const nearby = [
     { user_id: 'drv-1', distance_meters: 100 },
@@ -293,10 +323,12 @@ describe('PeerDispatchService', () => {
   });
 
   test('treats any non-ASSIST category as ACTIVE_THREAT', async () => {
-    await service.dispatchPeers({
-      ...event,
-      threatCategory: 'not_assist' as unknown as ThreatCategory,
-    });
+    await service.dispatchPeers(
+      makeRichEvent({
+        ...event,
+        threatCategory: 'not_assist' as unknown as ThreatCategory,
+      }),
+    );
 
     expect(eligibleMock).toHaveBeenCalledWith(
       expect.objectContaining({ threat_level: ThreatLevel.ACTIVE_THREAT }),
@@ -341,9 +373,12 @@ describe('PeerDispatchService', () => {
       expect.stringContaining('incident_peer_response'),
       [INCIDENT_ID, ['drv-1', 'drv-3'], [100, 2500]],
     );
+
+    // 🚨 FIX: Ensure we pass the rich `incident` payload down to the gateway
     expect(events.emit).toHaveBeenCalledWith('peer.notified', {
       incidentId: INCIDENT_ID,
       nearbyDrivers: [nearby[0], nearby[2]],
+      incident: event,
     });
   });
 
@@ -714,10 +749,10 @@ describe('IncidentGateway', () => {
 
   describe('event routing', () => {
     test('CREATED goes to super + the driver, and joins the driver to the incident room', () => {
-      const created = {
+      const created = makeRichEvent({
         incidentId: INCIDENT_ID,
         driverId: DRIVER_ID,
-      } as unknown as IncidentCreatedEvent;
+      });
 
       gateway.onIncidentCreated(created);
 
@@ -731,10 +766,12 @@ describe('IncidentGateway', () => {
     });
 
     test('CREATED without a driver only reaches super', () => {
-      gateway.onIncidentCreated({
-        incidentId: INCIDENT_ID,
-        driverId: null,
-      } as unknown as IncidentCreatedEvent);
+      gateway.onIncidentCreated(
+        makeRichEvent({
+          incidentId: INCIDENT_ID,
+          driverId: null,
+        }),
+      );
 
       expect(server.to).toHaveBeenCalledWith([Rooms.role('super')]);
       expect(server.in).not.toHaveBeenCalled();
@@ -807,21 +844,32 @@ describe('IncidentGateway', () => {
     });
 
     test('peer.notified sends one incident.peer_nearby per driver', () => {
+      // 🚨 FIX: Provide the full `incident` payload
+      const mockIncident = makeRichEvent({ incidentId: INCIDENT_ID });
+
       gateway.onPeerNotified({
         incidentId: INCIDENT_ID,
         nearbyDrivers: [
           { user_id: 'drv-1', distance_meters: 120 },
           { user_id: 'drv-2', distance_meters: 800 },
-        ] as never,
+        ] as NearbyUser[],
+        incident: mockIncident,
       });
 
       expect(server.to).toHaveBeenCalledTimes(2);
       expect(server.to).toHaveBeenNthCalledWith(1, [Rooms.user('drv-1')]);
+
+      // 🚨 FIX: Assert that it spreads the mock incident data + distance
       expect(emit).toHaveBeenNthCalledWith(1, 'incident.peer_nearby', {
-        incidentId: INCIDENT_ID,
+        ...mockIncident,
         distanceMeters: 120,
       });
+
       expect(server.to).toHaveBeenNthCalledWith(2, [Rooms.user('drv-2')]);
+      expect(emit).toHaveBeenNthCalledWith(2, 'incident.peer_nearby', {
+        ...mockIncident,
+        distanceMeters: 800,
+      });
     });
 
     test('wave.issued offers each responder with a rounded distance', () => {

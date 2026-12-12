@@ -148,18 +148,23 @@ export class IncidentService {
       throw new InternalServerErrorException('Incident could not be created');
     }
 
+    // Fetch rich enriched data for WebSocket broadcast
+    const enriched =
+      await this.incidentRepository.findIncidentByIdRich(incidentId);
+    if (!enriched) {
+      throw new InternalServerErrorException(
+        'Incident not found after creation',
+      );
+    }
+
     const event: IncidentCreatedEvent = {
-      incidentId,
+      ...this.base(enriched),
       triggerSource: dto.trigger_source,
       threatType: dto.threat_type,
       threatCategory: dto.threat_category,
       severity: dto.severity ?? null,
-      location: {
-        longitude: dto.location.longitude,
-        latitude: dto.location.latitude,
-      },
-      driverId,
     };
+
     this.events.emit(IncidentEvents.CREATED, event);
 
     return incidentId;
@@ -352,11 +357,15 @@ export class IncidentService {
       throw new ForbiddenException('You were not notified about this incident');
     }
 
+    const enriched =
+      await this.incidentRepository.findIncidentByIdRich(incidentId);
+    const emitPayload = enriched || incident;
+
     await this.safely(`peer response on incident ${incidentId}`, () => {
       const event: IncidentPeerRespondedEvent = {
-        ...this.base(incident),
+        ...this.base(emitPayload),
         peerDriverId,
-        status,
+        peerStatus: status, // 🚨 Renamed from `status` to `peerStatus`
       };
       this.events.emit(IncidentEvents.PEER_RESPONDED, event);
     });
@@ -455,11 +464,7 @@ export class IncidentService {
       'incident_closed',
     );
 
-    // The DB trigger incident_after_change already inserted the inbox rows
-    // for every responder who was CLAIMED / EN_ROUTE / ARRIVED at resolve
-    // time. Emit with skipInbox so FCM fires without duplicating the rows.
     await this.emitIncidentResolvedNotifications(incidentId);
-
     await this.announceStatus(incidentId);
   }
 
@@ -564,7 +569,6 @@ export class IncidentService {
     await this.afterIncidentChange(incidentId, (incident) => {
       const status: IncidentStatusChangedEvent = {
         ...this.base(incident),
-        status: incident.status,
       };
       this.events.emit(IncidentEvents.STATUS_CHANGED, status);
 
@@ -576,9 +580,6 @@ export class IncidentService {
       };
       this.events.emit(IncidentEvents.ESCALATED, escalated);
 
-      // The DB trigger incident_after_change already inserted the
-      // notification row for the claimant. Skip the inbox insert so we
-      // don't duplicate, but still emit so FCM fires.
       if (incident.claimed_by_id) {
         this.events.emit('notification.created', {
           userId: incident.claimed_by_id,
@@ -1107,12 +1108,23 @@ export class IncidentService {
     }
   }
 
+  // 🚨 FIXED: Maps the full rich entity to the payload
   private base(incident: IncidentEntity) {
     return {
       incidentId: incident.id,
       driverId: incident.driver_id,
       claimedById: incident.claimed_by_id,
       updatedAt: incident.updated_at.toISOString(),
+
+      status: incident.status,
+      location: incident.location,
+      created_at: incident.created_at,
+      claimed_at: incident.claimed_at,
+      on_scene_at: incident.on_scene_at,
+
+      driver: incident.driver || null,
+      responder: incident.responder || null,
+      peers: incident.peers || [],
     };
   }
 
@@ -1120,7 +1132,6 @@ export class IncidentService {
     return this.afterIncidentChange(incidentId, (incident) => {
       const event: IncidentStatusChangedEvent = {
         ...this.base(incident),
-        status: incident.status,
       };
       this.events.emit(IncidentEvents.STATUS_CHANGED, event);
     });
@@ -1194,13 +1205,14 @@ export class IncidentService {
     });
   }
 
+  // 🚨 FIXED: Uses the Rich fetch so all socket events carry the populated entity
   private afterIncidentChange(
     incidentId: string,
     publish: (incident: IncidentEntity) => void,
   ): Promise<void> {
     return this.safelyAsync(`incident ${incidentId}`, async () => {
       const incident =
-        await this.incidentRepository.findIncidentById(incidentId);
+        await this.incidentRepository.findIncidentByIdRich(incidentId);
       if (incident) publish(incident);
     });
   }
