@@ -9,4 +9,5 @@ export interface UserAuthRow {
   role: Role;
   command_center_id: string | null;
   account_status: AccountStatusEnum | null; //flagged: added a null for now, but should be removed later on.
+  email: string;
 }

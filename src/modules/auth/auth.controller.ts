@@ -11,6 +11,7 @@ import {
   Req,
   Res,
   UnauthorizedException,
+  UseGuards,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -29,8 +30,13 @@ import { EmailPasswordDto } from './dto/email-password.dto';
 import { ActionTokenPasswordDto } from './dto/action-token-password.dto';
 import { ReplyWithCookie } from './interfaces/reply-w-cookie.interface';
 import { AuthTokens } from './interfaces/auth-token.interface';
-import { GoogleSsoDto } from './dto/google-sso.dto';
+import { GoogleSsoDto, LinkGoogleSsoDto } from './dto/google-sso.dto';
 import { RefreshDTO } from './dto/refresh-token.dto';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { JwtGuard } from '../../common/guards/jwt.guard';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { Roles } from '../../common/decorators/role.decorator';
+import { Role } from '../../common/enums/role-enum';
 
 interface RequestWithCookies extends FastifyRequest {
   cookies: Record<string, string | undefined>;
@@ -98,6 +104,34 @@ export class AuthController {
     this.setRefreshTokenCookie(response, tokens.refreshToken);
 
     return tokens;
+  }
+  @HttpCode(HttpStatus.OK)
+  @Post('link/google')
+  @UseGuards(JwtGuard, RolesGuard)
+  @Roles(Role.DRIVER)
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Link a Google identity to the signed-in driver account',
+  })
+  @ApiBody({ type: LinkGoogleSsoDto })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Google account linked; subsequent sign-ins can use Continue with Google',
+    schema: { example: { message: 'Google account linked successfully.' } },
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Email mismatch or invalid Google token',
+  })
+  @ApiResponse({ status: 401, description: 'Not authenticated' })
+  @ApiResponse({ status: 403, description: 'Not a driver account' })
+  @ApiResponse({ status: 409, description: 'Google identity already linked' })
+  async linkGoogleAccount(
+    @Body() dto: LinkGoogleSsoDto,
+    @CurrentUser('sub') userId: string,
+  ): Promise<{ message: string }> {
+    return this.authService.linkGoogleAccount(userId, dto);
   }
 
   @HttpCode(HttpStatus.OK)

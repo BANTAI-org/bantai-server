@@ -25,6 +25,7 @@ import { AccountTokenPurposeEnum } from './enums/account-token-purpose.enum';
 import { AccountStatusEnum } from './enums/account-status.enum';
 import { GoogleService } from './providers/google.service';
 import { AuthProviderEnum } from '../responders/enums/auth-provider.enum';
+import { LinkGoogleSsoDto } from './dto/google-sso.dto';
 
 interface SignedTokens extends AuthTokens {
   refreshTokenHash: string;
@@ -40,6 +41,19 @@ export const INVALID_LINK_MESSAGE =
   'This link has expired or has already been used.';
 
 const BCRYPT_SALT_ROUNDS = 12;
+
+/**
+ * Detects a PostgreSQL unique_violation (SQLSTATE 23505). The partial unique
+ * indexes on user_identity from migration 005 are the real concurrency guard;
+ * the "already linked" pre-check in linkVerifiedIdentity races with them.
+ */
+function isUniqueViolation(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: string }).code === '23505'
+  );
+}
 
 @Injectable()
 export class AuthService {
@@ -238,6 +252,117 @@ export class AuthService {
     await this.authRepository.replaceAccountActionToken(data);
 
     return rawToken;
+  }
+
+  /**
+   * @description Links a Google identity to the currently signed-in account.
+   * Verifies the email the client declared matches the account email, and
+   * that Google's verified email also matches the account email, before
+   * binding the identity.
+   * @param {string} userId - The signed-in user's UUID (from JWT `sub`).
+   * @param {LinkGoogleSsoDto} dto - The Google ID token + declared email.
+   * @returns {Promise<{ message: string }>}
+   */
+  async linkGoogleAccount(
+    userId: string,
+    dto: LinkGoogleSsoDto,
+  ): Promise<{ message: string }> {
+    const user = await this.authRepository.findUserById(userId);
+
+    if (!user) {
+      throw new NotFoundException('Account not found.');
+    }
+    if (user.deleted_at !== null) {
+      throw new UnauthorizedException('Account has been deactivated.');
+    }
+
+    // 2. Confirmation gate: the client must declare the email we have on file.
+    //    Case-insensitive — migration 003 made uniqueness lower(email), so the
+    //    stored value may be any casing.
+    const accountEmail = user.email.trim().toLowerCase();
+    const claimedEmail = dto.email.trim().toLowerCase();
+
+    if (claimedEmail !== accountEmail) {
+      throw new BadRequestException(
+        'The email you provided does not match the signed-in account.',
+      );
+    }
+
+    // 3. Verify the Google token once, and compare its verified email to the
+    //    account email. This is the actual identity-binding check.
+    const verified = await this.googleService.verifyIdToken(dto.idToken);
+
+    if (verified.email.trim().toLowerCase() !== accountEmail) {
+      throw new BadRequestException(
+        'The Google account email does not match your account email.',
+      );
+    }
+
+    // 4. Reuse the shared linking path (handles "already linked" → 409).
+    await this.linkVerifiedIdentity(
+      userId,
+      AuthProviderEnum.GOOGLE,
+      verified.googleId,
+      verified.email,
+    );
+
+    return { message: 'Google account linked successfully.' };
+  }
+
+  /**
+   * @description Shared linking core: assumes the provider identity has
+   * already been verified against the provider's ID token. Enforces
+   * "one identity → one account" (409 if taken) and maps the DB-level
+   * unique_violation race to the same 409.
+   * @param {string} userId - The user to link to.
+   * @param {AuthProviderEnum} provider - The identity provider.
+   * @param {string} providerId - The provider's stable subject id.
+   * @param {string} email - The verified email from the provider.
+   * @returns {Promise<void>}
+   */
+  private async linkVerifiedIdentity(
+    userId: string,
+    provider: AuthProviderEnum,
+    providerId: string,
+    email: string,
+  ): Promise<void> {
+    const existingUser = await this.authRepository.findUserBySocialIdentity(
+      providerId,
+      provider,
+    );
+
+    if (existingUser) {
+      if (existingUser.id === userId) {
+        throw new ConflictException(
+          'This account is already linked to your profile.',
+        );
+      }
+      throw new ConflictException(
+        'This social account is already linked to another user.',
+      );
+    }
+
+    try {
+      await this.authRepository.linkUserIdentity(
+        userId,
+        provider,
+        providerId,
+        email,
+      );
+    } catch (err: unknown) {
+      // The pre-check above races with concurrent requests; the partial
+      // unique indexes from migration 005 are the real guard.
+      if (isUniqueViolation(err)) {
+        throw new ConflictException('This account is already linked.');
+      }
+      this.logger.error(
+        `Failed to link ${provider} identity for user ${userId}`,
+        err,
+      );
+      throw new InternalServerErrorException(
+        'Failed to link identity provider.',
+      );
+    }
   }
 
   /**
@@ -548,6 +673,8 @@ export class AuthService {
 
   /**
    * @description Links a social provider account to an existing user.
+   * Verifies the provider's ID token, then delegates to the shared
+   * linkVerifiedIdentity path.
    * @param {string} userId - The user's UUID.
    * @param {AuthProviderEnum} provider - The provider name.
    * @param {string} socialIdToken - The provider's ID token.
@@ -564,51 +691,20 @@ export class AuthService {
       );
     }
 
-    let providerId: string;
-    let email: string;
-
     if (provider === AuthProviderEnum.GOOGLE) {
       const verified = await this.googleService.verifyIdToken(socialIdToken);
-      providerId = verified.googleId;
-      email = verified.email;
-    } else {
-      throw new BadRequestException(
-        `Provider ${provider} is not supported for linking.`,
-      );
-    }
-
-    const existingUser = await this.authRepository.findUserBySocialIdentity(
-      providerId,
-      provider,
-    );
-
-    if (existingUser) {
-      if (existingUser.id === userId) {
-        throw new ConflictException(
-          'This account is already linked to your profile.',
-        );
-      }
-      throw new ConflictException(
-        'This social account is already linked to another user.',
-      );
-    }
-
-    try {
-      await this.authRepository.linkUserIdentity(
+      await this.linkVerifiedIdentity(
         userId,
         provider,
-        providerId,
-        email,
+        verified.googleId,
+        verified.email,
       );
-    } catch (err: unknown) {
-      this.logger.error(
-        `Failed to link ${provider} identity for user ${userId}`,
-        err,
-      );
-      throw new InternalServerErrorException(
-        'Failed to link identity provider.',
-      );
+      return;
     }
+
+    throw new BadRequestException(
+      `Provider ${provider} is not supported for linking.`,
+    );
   }
 
   /**

@@ -20,29 +20,50 @@ export class AuthRepository {
   /**
    * @description Finds a user by their email address for local login.
    * Includes account_status to reject pending accounts before password checks.
-   * @param {string} email - The user's email.
+   *
+   * Lookup is case-insensitive on the parameter side and uses lower(email)
+   * to match the partial unique index uq_user_account_email_lower from
+   * migration 003 (index expression is lower(email) WHERE deleted_at IS NULL),
+   * so a user stored as "Alice@X.com" is found by "alice@x.com".
+   *
+   * @param {string} email - The user's email (any casing, may have whitespace).
    * @returns {Promise<UserAuthRow | null>} The user row, or null if not found.
    */
   async findUserByEmail(email: string): Promise<UserAuthRow | null> {
     const sql = `
-      SELECT id, password_hash, role, account_status, deleted_at, command_center_id
+      SELECT id, password_hash, role, account_status, deleted_at, command_center_id, email
       FROM user_account 
-      WHERE email = $1 AND deleted_at IS NULL
+      WHERE lower(email) = $1 AND deleted_at IS NULL
       LIMIT 1;
     `;
-    const { rows } = await this.db.query<UserAuthRow>(sql, [email]);
+    const { rows } = await this.db.query<UserAuthRow>(sql, [
+      email.trim().toLowerCase(),
+    ]);
     return rows[0] || null;
   }
 
   /**
    * @description Retrieves the current account status of a user by email.
-   * @param {string} email - The user's email.
+   *
+   * Case-insensitive for the same reason as findUserByEmail. Also filters
+   * deleted_at IS NULL because migration 003's uniqueness only applies to
+   * live accounts — a live user and a soft-deleted one can share the same
+   * lower(email), so without this filter the lookup can match the deleted
+   * row and report the wrong status.
+   *
+   * @param {string} email - The user's email (any casing, may have whitespace).
    * @returns {Promise<AccountStatusEnum | null>} The account status, or null.
    */
   async getAccountStatus(email: string): Promise<AccountStatusEnum | null> {
-    const sql =
-      'SELECT account_status FROM user_account WHERE email = $1 LIMIT 1';
-    const result = await this.db.query<AccountStatusInterface>(sql, [email]);
+    const sql = `
+      SELECT account_status
+      FROM user_account
+      WHERE lower(email) = $1 AND deleted_at IS NULL
+      LIMIT 1;
+    `;
+    const result = await this.db.query<AccountStatusInterface>(sql, [
+      email.trim().toLowerCase(),
+    ]);
     return result.rows[0]?.account_status ?? null;
   }
 
@@ -98,7 +119,8 @@ export class AuthRepository {
    */
   async findUserByRefreshTokenHash(hash: string): Promise<UserAuthRow | null> {
     const sql = `
-      SELECT u.id, u.password_hash, u.role, u.deleted_at, u.command_center_id 
+      SELECT u.id, u.email, u.password_hash, u.role, u.account_status,
+             u.deleted_at, u.command_center_id
       FROM user_account u
       INNER JOIN user_session s ON u.id = s.user_id
       WHERE s.refresh_token_hash = $1 
@@ -177,7 +199,8 @@ export class AuthRepository {
     authProvider: AuthProviderEnum,
   ): Promise<UserAuthRow | null> {
     const sql = `
-      SELECT u.id, u.password_hash, u.role, u.account_status, u.deleted_at, u.command_center_id
+      SELECT u.id, u.email, u.password_hash, u.role, u.account_status,
+             u.deleted_at, u.command_center_id
       FROM user_account u
       INNER JOIN user_identity i ON u.id = i.user_id
       WHERE i.provider_id = $1 
