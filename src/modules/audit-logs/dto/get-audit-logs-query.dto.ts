@@ -45,7 +45,8 @@ export class GetAuditLogsQueryDto {
   cursor?: string;
 
   @ApiPropertyOptional({
-    description: 'Required for Super Admins. Ignored for Admins.',
+    description:
+      'The Command Center UUID to scope results. Required for Super Admins.',
   })
   @IsOptional()
   @IsUUID()

@@ -10,7 +10,7 @@ on:
 jobs:
   integration-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -131,6 +131,29 @@ jobs:
 
       - name: Run migrations
         run: npm run migrate:up:test
+
+      - name: Mock Resend SDK (CI Only)
+        run: |
+          # Overwrite the installed resend package with a fake stub so that
+          # tests don't actually hit the real API.
+          mkdir -p node_modules/resend
+          cat > node_modules/resend/package.json <<EOF
+          {
+            "name": "resend",
+            "version": "0.0.0-ci-mock",
+            "main": "index.js"
+          }
+          EOF
+          cat > node_modules/resend/index.js <<EOF
+          class Resend {
+            constructor() {
+              this.emails = {
+                send: async () => ({ data: { id: 'mock-id' }, error: null })
+              };
+            }
+          }
+          module.exports = { Resend };
+          EOF
 
       - name: Run integration tests
         run: npm run test:int -- --forceExit

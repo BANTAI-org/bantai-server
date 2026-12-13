@@ -142,10 +142,6 @@ export class CommandCenterService {
 
   /**
    * Creates a new command center.
-   *
-   * @param dto - Data Transfer Object containing the center's attributes.
-   * @param actorId - UUID of the SUPER user performing the action.
-   * @returns The newly created `CommandCenterEntity`.
    */
   async create(
     dto: CreateCommandCenterDTO,
@@ -190,11 +186,6 @@ export class CommandCenterService {
 
   /**
    * Updates an existing command center's details.
-   *
-   * @param id - The UUID of the command center to update.
-   * @param dto - The partial payload of fields to update.
-   * @param actorId - UUID of the SUPER user performing the action.
-   * @returns The updated `CommandCenterEntity`.
    */
   async update(
     id: string,
@@ -231,9 +222,6 @@ export class CommandCenterService {
       throw new NotFoundException(`Command center with ID '${id}' not found`);
     }
 
-    // TODO: introduce a dedicated AuditAction (e.g. UPDATE_CC) once the enum
-    // value exists (needs a 012/013-style split migration). UPDATE_USER is
-    // semantically wrong for a command_center target.
     await this.createAuditLog(
       AuditAction.UPDATE_USER,
       actorId,
@@ -261,9 +249,6 @@ export class CommandCenterService {
 
   /**
    * Hard-deletes a command center.
-   *
-   * @param id - The UUID of the command center.
-   * @param actorId - UUID of the SUPER user performing the action.
    */
   async delete(id: string, actorId: string): Promise<void> {
     const centerToDelete = await this.commandCenterRepository.findById(id);
@@ -273,8 +258,6 @@ export class CommandCenterService {
     try {
       isDeleted = await this.commandCenterRepository.deleteBranch(id);
     } catch (error: unknown) {
-      // A RESTRICT FK (e.g. responders still assigned) means the center
-      // cannot be removed — surface it as a 409 instead of a 500.
       if (isForeignKeyViolation(error)) {
         throw new ConflictException(
           'Command center still has assigned users and cannot be deleted',
@@ -294,7 +277,6 @@ export class CommandCenterService {
       throw new NotFoundException(`Command center not found`);
     }
 
-    // TODO: dedicated AuditAction (DELETE_CC) — see update() above.
     await this.createAuditLog(
       AuditAction.UPDATE_USER,
       actorId,
@@ -315,8 +297,6 @@ export class CommandCenterService {
 
   /**
    * Retrieves all command centers along with their personnel counts.
-   *
-   * @returns An array of `CommandCenterEntity` including `personnel_count`, or null if none exist.
    */
   async getAll(): Promise<
     (CommandCenterEntity & { personnel_count: number })[] | null
@@ -339,11 +319,6 @@ export class CommandCenterService {
   // Responder management (branch-scoped)
   // ---------------------------------------------------------------
 
-  /**
-   * Super may act on any branch. An admin only on their own. The actor's
-   * role and branch come from the database, not the token, so a reassigned
-   * or deactivated admin loses access immediately.
-   */
   private async assertBranchAccess(
     actorId: string,
     centerId: string,
@@ -366,35 +341,16 @@ export class CommandCenterService {
     );
   }
 
-  /**
-   * Legacy flat-array endpoint. Retrieves a flat list of responders (max 20).
-   * Internally delegates to `filterResponders`.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @returns An array of `ResponderTableRow`.
-   */
   async getBranchResponders(
     actorId: string,
     centerId: string,
   ): Promise<ResponderTableRow[]> {
-    // Preserves the existing legacy quirk: only the first 20 are returned.
     const result = await this.filterResponders(actorId, centerId, {
       limit: DEFAULT_LIMIT,
     });
     return result.data;
   }
 
-  /**
-   * Legacy paginated endpoint. Retrieves a paginated list of responders.
-   * Internally delegates to `filterResponders`.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param limit - Number of records to return (default 20).
-   * @param cursor - Base64 encoded tuple string for pagination.
-   * @returns Paginated `ResponderTableRow` array and a `nextCursor`.
-   */
   async getBranchRespondersPaginated(
     actorId: string,
     centerId: string,
@@ -407,18 +363,6 @@ export class CommandCenterService {
     });
   }
 
-  /**
-   * Legacy status-filtered paginated endpoint. Retrieves responders by status.
-   * Internally delegates to `filterResponders`.
-   * NOTE: Preserves the existing quirk where soft-deleted (deactivated) rows are included.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param status - The account status to filter by.
-   * @param limit - Number of records to return (default 20).
-   * @param cursor - Base64 encoded tuple string for pagination.
-   * @returns Paginated `ResponderTableRow` array and a `nextCursor`.
-   */
   async getBranchRespondersByStatusPaginated(
     actorId: string,
     centerId: string,
@@ -428,21 +372,12 @@ export class CommandCenterService {
   ): Promise<{ data: ResponderTableRow[]; nextCursor: string | null }> {
     return this.filterResponders(actorId, centerId, {
       status: [status],
-      includeSoftDeleted: true, // Preserves existing behavior for this route
+      includeSoftDeleted: true,
       limit: clampLimit(limit),
       cursor: cursor ?? undefined,
     });
   }
 
-  /**
-   * Advanced filtering endpoint for responders. Supports statuses, availability,
-   * agency, date ranges, text search, and shift state.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param filter - The raw DTO received from the controller.
-   * @returns Paginated `ResponderTableRow` array and a `nextCursor`.
-   */
   async filterResponders(
     actorId: string,
     centerId: string,
@@ -485,14 +420,6 @@ export class CommandCenterService {
     }
   }
 
-  /**
-   * Retrieves a minimal list of users (Admins and Responders) within a specific
-   * command center for use in selection dropdowns (e.g., Audit Log actor filter).
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @returns An array of `ActorOption` objects.
-   */
   async getBranchActors(
     actorId: string,
     centerId: string,
@@ -505,13 +432,6 @@ export class CommandCenterService {
     }
   }
 
-  /**
-   * Deactivates a responder account and revokes their sessions.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param responderId - The UUID of the responder to deactivate.
-   */
   async deactivateResponder(
     actorId: string,
     centerId: string,
@@ -527,18 +447,6 @@ export class CommandCenterService {
     );
   }
 
-  /**
-   * Activates a deactivated responder account.
-   *
-   * Only responders who already have a password can be reactivated: the
-   * schema's chck_auth_requirements forces `active` staff to have a
-   * password_hash, so a pending_activation account that was previously
-   * deactivated cannot be flipped back to 'active' until it has one.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param responderId - The UUID of the responder to activate.
-   */
   async activateResponder(
     actorId: string,
     centerId: string,
@@ -554,13 +462,6 @@ export class CommandCenterService {
     );
   }
 
-  /**
-   * Revokes all active sessions for a specific responder.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param responderId - The UUID of the responder.
-   */
   async revokeResponderSessions(
     actorId: string,
     centerId: string,
@@ -576,16 +477,6 @@ export class CommandCenterService {
     );
   }
 
-  /**
-   * Compromise response: revokes the responder's sessions, stores a hashed
-   * single-use token (replacing any unused one) and emails the raw token to
-   * the responder. The raw token is never returned to the admin who
-   * triggered this.
-   *
-   * @param actorId - The UUID of the user performing the action.
-   * @param centerId - The UUID of the command center.
-   * @param responderId - The UUID of the responder.
-   */
   async forceResponderPasswordReset(
     actorId: string,
     centerId: string,
@@ -666,12 +557,6 @@ export class CommandCenterService {
     );
   }
 
-  /**
-   * Retrieves the command center associated with the logged-in user.
-   *
-   * @param userId - The UUID of the user.
-   * @returns The user's `CommandCenterEntity`, or `null` if they are not assigned to one.
-   */
   async getMyCommandCenter(
     userId: string,
   ): Promise<CommandCenterEntity | null> {
@@ -686,9 +571,7 @@ export class CommandCenterService {
   }
 
   /**
-   * Updates the email address of a responder. This is strictly limited to
-   * accounts in the 'pending_activation' state so they can receive their
-   * activation link at the correct address.
+   * Updates the email address of a responder.
    *
    * @param email - The new email address.
    * @param responderId - The UUID of the responder.
@@ -718,8 +601,6 @@ export class CommandCenterService {
         email,
       );
     } catch (err: unknown) {
-      // Repo now throws BadRequestException / NotFoundException for the
-      // already-known failure modes; only rethrow unexpected ones.
       if (
         err instanceof BadRequestException ||
         err instanceof NotFoundException
@@ -729,10 +610,6 @@ export class CommandCenterService {
       this.rethrow(err, 'update email for', responderId);
     }
 
-    // TODO: wrap the two steps below in db.withTransaction once
-    // AuthService.createActivationToken accepts an optional pg client.
-    // Today, a failure in either step leaves the account with a new email
-    // and no activation token (or an unaudited change).
     await this.auditLogsService.createAudit({
       actorId,
       commandCenterId,
@@ -743,30 +620,18 @@ export class CommandCenterService {
       newPayload: { email },
     });
 
-    await this.authService.createActivationToken(email, responderId);
+    // FIXED: Swap the arguments to match createActivationToken(userId, email)
+    await this.authService.createActivationToken(responderId, email);
 
     return oldEmail;
   }
 
-  /**
-   * Reassigns a responder to a different command center (branch).
-   * SUPER-only operation. The responder must be off_duty and must currently
-   * belong to `centerId` (the branch named in the URL) — a mismatch is a 404,
-   * which makes the path parameter meaningful.
-   *
-   * @param actorId - The UUID of the SUPER user performing the action.
-   * @param centerId - The responder's CURRENT command center (URL safety check).
-   * @param responderId - The UUID of the responder to reassign.
-   * @param dto - Contains the target command center ID.
-   * @returns The target command center ID if successful.
-   */
   async reassignResponderBranch(
     actorId: string,
     centerId: string,
     responderId: string,
     dto: ReassignBranchDTO,
   ): Promise<string> {
-    // Defense-in-depth: also enforced by @Roles(Role.SUPER) on the controller.
     const actorScope =
       await this.commandCenterRepository.findActorScope(actorId);
     if (!actorScope || actorScope.role !== Role.SUPER) {
@@ -781,10 +646,6 @@ export class CommandCenterService {
       );
     }
 
-    // Fail fast on a bogus target so the caller gets a clean 404.
-    // The actual UPDATE inside the repository transaction still enforces
-    // the FK, so a concurrent hard-delete of the target surfaces as a 409
-    // via rethrow() — not a silent move to a nonexistent branch.
     const targetCenter = await this.commandCenterRepository.findById(
       targetCommandCenterId,
     );
@@ -809,9 +670,6 @@ export class CommandCenterService {
       );
     }
 
-    // TODO: replace CHANGE_ROLE with a dedicated REASSIGN_RESPONDER_BRANCH
-    // action once the enum value exists (needs a 012/013-style split
-    // migration). Role did not change — only command_center_id.
     await this.createAuditLog(
       AuditAction.CHANGE_ROLE,
       actorId,

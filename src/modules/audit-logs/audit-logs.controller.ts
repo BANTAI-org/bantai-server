@@ -34,14 +34,46 @@ import {
 export class AuditLogsController {
   constructor(private readonly auditLogsService: AuditLogsService) {}
 
-  // GET /audit-logs
-  // - super: must pass ?commandCenterId=<uuid>
-  // - admin: scope comes from their JWT
   @Get()
-  @ApiOperation({ summary: 'List audit logs' })
+  @ApiOperation({ summary: 'List audit logs (paginated & filtered)' })
+  @ApiQuery({
+    name: 'commandCenterId',
+    required: true,
+    type: String,
+    description: 'The Command Center UUID scope',
+  })
+  @ApiQuery({
+    name: 'category',
+    required: false,
+    type: [String],
+    description: 'Filter by Category (maps to target_entity)',
+  })
+  @ApiQuery({
+    name: 'action',
+    required: false,
+    type: [String],
+    description: 'Filter by Action (audit_action enum)',
+  })
+  @ApiQuery({
+    name: 'from',
+    required: false,
+    type: String,
+    description: 'Start date (YYYY-MM-DD)',
+  })
+  @ApiQuery({
+    name: 'to',
+    required: false,
+    type: String,
+    description: 'End date (YYYY-MM-DD)',
+  })
+  @ApiQuery({
+    name: 'actorId',
+    required: false,
+    type: String,
+    description: 'Filter by specific Actor UUID',
+  })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiQuery({ name: 'cursor', required: false, type: String })
-  @ApiQuery({ name: 'commandCenterId', required: false, type: String })
   @ApiResponse({ status: 200, description: 'Audit log page returned' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @Roles(Role.ADMIN, Role.SUPER)
@@ -53,14 +85,11 @@ export class AuditLogsController {
     return this.auditLogsService.getAllAuditLogs(user, query);
   }
 
-  // GET /audit-logs/:id   (id = audit log UUID)
-  // - super: must pass ?commandCenterId=<uuid>
-  // - admin: scope comes from their JWT
   @Get(':id')
   @ApiOperation({ summary: 'Get an audit log by ID' })
   @ApiParam({ name: 'id', description: 'Audit log UUID' })
+  @ApiQuery({ name: 'commandCenterId', required: true, type: String })
   @ApiQuery({ name: 'createdAt', required: false, type: String })
-  @ApiQuery({ name: 'commandCenterId', required: false, type: String })
   @ApiResponse({ status: 200, description: 'Audit log returned' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 404, description: 'Audit log not found' })
