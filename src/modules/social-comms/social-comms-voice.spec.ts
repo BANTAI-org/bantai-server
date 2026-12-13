@@ -19,6 +19,7 @@ import { SocialVoiceService } from './social-voice.service';
 import { SocialRealtimeKitService } from './social-realtimekit.service';
 import { SocialVoiceGateway } from './social-voice.gateway';
 import { JoinVoiceRoomDto, VoiceRoomResponseDto } from './dto/social-voice.dto';
+import type { IncidentCreatedEvent } from '../incidents/events/incident-events';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -587,14 +588,23 @@ describe('SocialVoiceGateway', () => {
   let gateway: SocialVoiceGateway;
   let mockJwt: {
     verifyAsync: jest.Mock<
-      (token: string, opts: unknown) => Promise<{ sub: string }>
+      (token: string, opts: unknown) => Promise<{ sub: string; role: string }>
     >;
   };
   let mockConfig: { getOrThrow: jest.Mock<(key: string) => string> };
 
-  const setRooms = (rooms: Map<string, Set<string>>) => {
+  /**
+   * Installs a fake server that provides both `adapter.rooms` (used by
+   * handleConnection) and `sockets` (used by handleIncidentCreated).
+   * Tests that only care about one can pass defaults for the other.
+   */
+  const installServer = (
+    rooms: Map<string, Set<string>> = new Map(),
+    sockets: Map<string, Socket> = new Map(),
+  ) => {
     (gateway as unknown as { server: unknown }).server = {
       adapter: { rooms },
+      sockets,
     };
   };
 
@@ -602,8 +612,13 @@ describe('SocialVoiceGateway', () => {
     silenceLogger();
     mockJwt = {
       verifyAsync: jest
-        .fn<(token: string, opts: unknown) => Promise<{ sub: string }>>()
-        .mockResolvedValue({ sub: USER_ID }),
+        .fn<
+          (
+            token: string,
+            opts: unknown,
+          ) => Promise<{ sub: string; role: string }>
+        >()
+        .mockResolvedValue({ sub: USER_ID, role: 'driver' }),
     };
     mockConfig = {
       getOrThrow: jest
@@ -614,6 +629,7 @@ describe('SocialVoiceGateway', () => {
       mockJwt as unknown as JwtService,
       mockConfig as unknown as ConfigService,
     );
+    installServer();
   });
 
   afterEach(() => {
@@ -650,6 +666,7 @@ describe('SocialVoiceGateway', () => {
       });
       expect(socket.data).toEqual({
         userId: USER_ID,
+        role: 'driver',
         geohash: 'wdw56r',
         displayName: 'Juan Dela Cruz',
       });
@@ -728,6 +745,22 @@ describe('SocialVoiceGateway', () => {
       expect(socket.data).toEqual({});
     });
 
+    test.each(['responder', 'admin', 'super'])(
+      'rejects non-driver role %s with "unauthorized"',
+      async (role) => {
+        mockJwt.verifyAsync.mockResolvedValue({ sub: USER_ID, role });
+        const { socket, asSocket } = makeSocket({
+          auth: { token: 'jwt-token' },
+          query: validQuery,
+        });
+
+        const error = await runHandshake(asSocket);
+
+        expect(error?.message).toBe('unauthorized');
+        expect(socket.data).toEqual({});
+      },
+    );
+
     test.each([
       ['missing geohash', { displayName: 'Juan' }],
       ['empty geohash', { geohash: '', displayName: 'Juan' }],
@@ -751,6 +784,7 @@ describe('SocialVoiceGateway', () => {
     const ROOM = 'social:voice:wdw56r';
     const connectedData = {
       userId: USER_ID,
+      role: 'driver',
       geohash: 'wdw56r',
       displayName: 'Juan Dela Cruz',
     };
@@ -769,7 +803,7 @@ describe('SocialVoiceGateway', () => {
     });
 
     test('joins the geohash room, notifies peers and sends the room state', () => {
-      setRooms(
+      installServer(
         new Map([[ROOM, new Set(['socket-a', 'socket-b', 'socket-c'])]]),
       );
       const { socket, roomEmit, asSocket } = makeSocket({
@@ -791,7 +825,7 @@ describe('SocialVoiceGateway', () => {
     });
 
     test('falls back to a peer count of 1 when the room is not tracked yet', () => {
-      setRooms(new Map());
+      installServer(new Map());
       const { socket, asSocket } = makeSocket({ data: connectedData });
 
       gateway.handleConnection(asSocket);
@@ -823,6 +857,117 @@ describe('SocialVoiceGateway', () => {
 
       expect(socket.to).not.toHaveBeenCalled();
       expect(roomEmit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('handleIncidentCreated', () => {
+    const incidentEvent = (
+      overrides: Partial<IncidentCreatedEvent> = {},
+    ): IncidentCreatedEvent =>
+      ({
+        incidentId: 'incident-1',
+        triggerSource: 'MANUAL_SOS',
+        threatType: 'COLLISION',
+        threatCategory: 'ASSIST',
+        severity: 'MINOR',
+        location: { longitude: 121.0, latitude: 14.6 },
+        driverId: USER_ID,
+        ...overrides,
+      }) as unknown as IncidentCreatedEvent;
+
+    test('force-closes every social-voice socket belonging to the victim', () => {
+      const victimSocketA = makeSocket({
+        data: { userId: USER_ID, geohash: 'wdw56r', displayName: 'Juan' },
+      });
+      const victimSocketB = makeSocket({
+        data: { userId: USER_ID, geohash: 'wdw57a', displayName: 'Juan' },
+      });
+      const otherUser = makeSocket({
+        data: {
+          userId: 'other-user',
+          geohash: 'wdw56r',
+          displayName: 'Pedro',
+        },
+      });
+      installServer(
+        new Map(),
+        new Map<string, Socket>([
+          ['sock-a', victimSocketA.asSocket],
+          ['sock-b', victimSocketB.asSocket],
+          ['sock-c', otherUser.asSocket],
+        ]),
+      );
+
+      gateway.handleIncidentCreated(incidentEvent());
+
+      // Both victim sockets receive the terminal frame + disconnect
+      expect(victimSocketA.socket.emit).toHaveBeenCalledWith(
+        'voice.force_closed',
+        { reason: 'incident_started', incidentId: 'incident-1' },
+      );
+      expect(victimSocketA.socket.disconnect).toHaveBeenCalledWith(true);
+      expect(victimSocketB.socket.emit).toHaveBeenCalledWith(
+        'voice.force_closed',
+        { reason: 'incident_started', incidentId: 'incident-1' },
+      );
+      expect(victimSocketB.socket.disconnect).toHaveBeenCalledWith(true);
+
+      // Other user is untouched
+      expect(otherUser.socket.emit).not.toHaveBeenCalled();
+      expect(otherUser.socket.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('is a no-op when the incident has no driver (CENTER_MANUAL)', () => {
+      const someSocket = makeSocket({
+        data: { userId: USER_ID, geohash: 'wdw56r' },
+      });
+      installServer(new Map(), new Map([['sock-a', someSocket.asSocket]]));
+
+      gateway.handleIncidentCreated(incidentEvent({ driverId: null }));
+
+      expect(someSocket.socket.emit).not.toHaveBeenCalled();
+      expect(someSocket.socket.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('is a no-op when nobody in social-voice matches the victim', () => {
+      const otherSocket = makeSocket({
+        data: { userId: 'other-user', geohash: 'wdw56r' },
+      });
+      installServer(new Map(), new Map([['sock-a', otherSocket.asSocket]]));
+
+      gateway.handleIncidentCreated(incidentEvent());
+
+      expect(otherSocket.socket.emit).not.toHaveBeenCalled();
+      expect(otherSocket.socket.disconnect).not.toHaveBeenCalled();
+    });
+
+    test('is a no-op when the server has no sockets (e.g. before init)', () => {
+      installServer(new Map(), new Map());
+
+      // Must not throw
+      expect(() =>
+        gateway.handleIncidentCreated(incidentEvent()),
+      ).not.toThrow();
+    });
+
+    test('emits voice.force_closed BEFORE disconnecting the socket', () => {
+      const socket = makeSocket({
+        data: { userId: USER_ID, geohash: 'wdw56r' },
+      });
+      const order: string[] = [];
+      socket.socket.emit.mockImplementation(() => {
+        order.push('emit');
+        return true;
+      });
+      socket.socket.disconnect.mockImplementation(() => {
+        order.push('disconnect');
+      });
+
+      installServer(new Map(), new Map([['sock-a', socket.asSocket]]));
+
+      gateway.handleIncidentCreated(incidentEvent());
+
+      expect(order).toEqual(['emit', 'disconnect']);
     });
   });
 });

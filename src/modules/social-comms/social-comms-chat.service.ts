@@ -65,6 +65,50 @@ export class SocialCommsChatService {
     this.logger.log(`User ${userId} joined social lounge ${channelId}`);
   }
 
+  /**
+   * Explicit "leave the lounge" flow.
+   *
+   * Idempotent — calling it when the user is not a member is a no-op.
+   * Called from `POST /social-comms/chat/:channelId/leave`.
+   *
+   * Once `left_at` is set, `isParticipant()` returns false for this pair,
+   * which means:
+   *   - The `social-comms` socket handshake rejects any reconnect attempt.
+   *   - `sendMessage` / `getMessages` return 403 for this user.
+   *
+   * The client is expected to disconnect its `social-comms` socket after
+   * this returns. If the user is joining an incident channel immediately
+   * after (per the priority rule in the app), the flow is:
+   *
+   *   POST /social-comms/chat/:channelId/leave   ← this call
+   *   disconnect social-comms socket
+   *   POST /comms/:incidentId/join
+   *   connect comms socket
+   *
+   * The two systems are independent — no server-side coupling, no event
+   * coordination. The only shared primitive is the JWT.
+   *
+   * 404 when the channel does not exist, mirroring the incident comms
+   * `leaveChannel` convention. Once the channel is known to exist, a
+   * non-member call is treated as a successful no-op.
+   */
+  async leaveLounge(channelId: string, userId: string): Promise<void> {
+    const lounge = await this.repo.findChannelById(channelId);
+    if (!lounge) {
+      throw new NotFoundException('Lounge not found.');
+    }
+
+    const isMember = await this.repo.isParticipant(channelId, userId);
+    if (!isMember) {
+      // Already left, or never joined. Either way the user's intent (not be
+      // in the lounge) is satisfied.
+      return;
+    }
+
+    await this.repo.removeParticipant(channelId, userId);
+    this.logger.log(`User ${userId} left social lounge ${channelId}.`);
+  }
+
   async sendMessage(
     channelId: string,
     senderId: string,

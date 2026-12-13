@@ -12,7 +12,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { JwtPayload } from '../auth/interfaces/jwt-payload.interface';
 import { SocialMessageResponseDto } from './dto/social-comms.dto';
 import { SocialCommsEvents } from './social-comms-chat.service';
-import { SocialCommsChatRepository } from './social-comms-chat.repository'; // <-- IMPORT THIS
+import { SocialCommsChatRepository } from './social-comms-chat.repository';
 
 const SocialRooms = {
   channel: (id: string) => `social:channel:${id}`,
@@ -36,7 +36,7 @@ export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
   constructor(
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
-    private readonly repo: SocialCommsChatRepository, // <-- INJECT REPO
+    private readonly repo: SocialCommsChatRepository,
   ) {}
 
   afterInit(server: Namespace): void {
@@ -123,4 +123,7 @@ export class SocialCommsGateway implements OnGatewayInit, OnGatewayConnection {
 
     return payload.sub;
   }
+  /**
+   *
+   */
 }

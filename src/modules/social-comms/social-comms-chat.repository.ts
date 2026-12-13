@@ -92,6 +92,26 @@ export class SocialCommsChatRepository {
     );
   }
 
+  /**
+   * Soft-deletes the participant row so the socket handshake rejects any
+   * reconnect attempt via `isParticipant()`.
+   *
+   * Scoped to `left_at IS NULL` so a duplicate leave (or a leave after the
+   * user was already removed by some other path) does not overwrite the
+   * original leave timestamp.
+   *
+   * Matches the incident comms semantics: `CommsRepository.removeParticipant`
+   * uses the same `left_at IS NULL` guard, so both sides behave identically
+   * when a driver moves between a social lounge and an incident channel.
+   */
+  async removeParticipant(channelId: string, userId: string): Promise<void> {
+    await this.db.query(
+      `UPDATE social_participant SET left_at = now()
+        WHERE channel_id = $1::uuid AND user_id = $2::uuid AND left_at IS NULL`,
+      [channelId, userId],
+    );
+  }
+
   async saveMessage(
     channelId: string,
     senderId: string,

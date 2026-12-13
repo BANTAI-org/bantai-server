@@ -82,6 +82,41 @@ export class SocialCommsChatController {
     return { success: true };
   }
 
+  /**
+   * Explicit leave endpoint.
+   *
+   * Closes the `social_participant` row (`left_at = now()`), which makes
+   * `isParticipant()` return false for this user. That in turn:
+   *   - Rejects any reconnect attempt on the `social-comms` socket.
+   *   - Blocks `sendMessage` / `getMessages` (both throw 403).
+   *
+   * Primary client flow that uses this: a driver is in their operator
+   * lounge, receives an incident push on the `incidents` namespace, calls
+   * this endpoint, disconnects the `social-comms` socket, and joins the
+   * incident channel via `POST /comms/:incidentId/join`. The two systems
+   * share nothing on the server side — coordination is purely on the
+   * client.
+   *
+   * Idempotent: calling it when already outside the lounge is a no-op.
+   */
+  @Post(':channelId/leave')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Roles(Role.DRIVER)
+  @ApiOperation({
+    summary: 'Leave the operator lounge',
+    description:
+      'Idempotent. Marks the caller as having left the lounge so the social-comms socket handshake will reject reconnection and message endpoints return 403. The client should disconnect its social-comms socket after this returns. Calling it when already outside the lounge is a no-op.',
+  })
+  @ApiParam({ name: 'channelId', description: 'Channel UUID', format: 'uuid' })
+  @ApiResponse({ status: 204, description: 'Left the lounge.' })
+  @ApiResponse({ status: 404, description: 'Lounge not found.' })
+  async leave(
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @CurrentUser('sub') userId: string,
+  ): Promise<void> {
+    await this.service.leaveLounge(channelId, userId);
+  }
+
   @Post(':channelId/messages')
   @Roles(Role.DRIVER)
   @ApiOperation({ summary: 'Send a message to the lounge' })

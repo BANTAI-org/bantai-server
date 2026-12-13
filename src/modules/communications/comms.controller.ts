@@ -71,6 +71,8 @@ export class CommsController {
   @ApiRoles(...ANY_USER)
   @ApiOperation({
     summary: 'Join a tactical channel and get a RealtimeKit token',
+    description:
+      'Victim, responders, admins and super may always join. Peer drivers may join in notified / acknowledged / en_route / on_scene state — but cannot talk (PTT or chat) until en_route. Strangers and stood_down peers cannot join.',
   })
   @ApiParam({
     name: 'incidentId',
@@ -81,6 +83,10 @@ export class CommsController {
     status: 201,
     description: 'Successfully joined channel',
     type: JoinChannelResponseDto,
+  })
+  @ApiResponse({
+    status: 403,
+    description: 'Caller is not authorized to join this channel',
   })
   async join(
     @Param('incidentId', ParseUUIDPipe) incidentId: string,
@@ -94,6 +100,25 @@ export class CommsController {
       role,
       dto.displayName,
     );
+  }
+
+  @Post(':channelId/leave')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @Roles(...ANY_USER)
+  @ApiRoles(...ANY_USER)
+  @ApiOperation({
+    summary: 'Leave a comms channel',
+    description:
+      'Idempotent. Removes the caller from the participant roster and releases any mic request. The client is expected to disconnect its comms socket after this returns. Calling it when already outside the channel is a no-op.',
+  })
+  @ApiParam({ name: 'channelId', description: 'Channel UUID', format: 'uuid' })
+  @ApiResponse({ status: 204, description: 'Left the channel' })
+  @ApiResponse({ status: 404, description: 'Channel not found' })
+  async leave(
+    @Param('channelId', ParseUUIDPipe) channelId: string,
+    @CurrentUser('sub') userId: string,
+  ): Promise<void> {
+    await this.commsService.leaveChannel(channelId, userId);
   }
 
   @Get(':channelId/participants')
@@ -141,12 +166,12 @@ export class CommsController {
 
   @Post(':channelId/radio/request')
   @HttpCode(HttpStatus.OK)
-  @Roles(Role.DRIVER, Role.RESPONDER)
-  @ApiRoles(Role.DRIVER, Role.RESPONDER)
+  @Roles(...ANY_USER)
+  @ApiRoles(...ANY_USER)
   @ApiOperation({
-    summary: 'Request the Push-to-Talk microphone',
+    summary: 'Request the microphone',
     description:
-      'Victims of HAZARD incidents can request OPEN_MIC for hands-free communication.',
+      'Victim and responders/admins/super may request OPEN_MIC for hands-free communication. Peer drivers are PTT-only. Peers must be en_route or on_scene before they can request any mode.',
   })
   @ApiParam({ name: 'channelId', description: 'Channel UUID', format: 'uuid' })
   @ApiResponse({

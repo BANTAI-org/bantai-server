@@ -17,6 +17,7 @@ import { CommsRepository } from './comms.repository';
 export const CommsEvents = {
   QUEUE_UPDATED: 'comms.queue_updated',
   MESSAGE_NEW: 'comms.message_new',
+  CHANNEL_CLOSED: 'comms.channel_closed',
 } as const;
 
 const CommsRooms = {
@@ -88,6 +89,30 @@ export class CommsGateway implements OnGatewayInit, OnGatewayConnection {
     this.server
       .to(CommsRooms.channel(payload.channelId))
       .emit(CommsEvents.MESSAGE_NEW, payload.message);
+  }
+
+  /**
+   * Fired when a channel is closed (incident RESOLVED / CANCELLED).
+   *
+   * Two things happen in order:
+   *   1. Emit `comms.channel_closed` so clients can tear down their WebRTC
+   *      audio session gracefully (stop mic, close peer connections).
+   *   2. Force-disconnect every socket in the room so a client cannot keep
+   *      listening to an archived channel. The DB has already set
+   *      `left_at = now()` on every participant row, so any reconnect
+   *      attempt will be rejected by `isParticipant()` in the handshake.
+   */
+  @OnEvent(CommsEvents.CHANNEL_CLOSED)
+  handleChannelClosed(payload: {
+    channelId: string;
+    reason: 'incident_resolved' | 'incident_cancelled';
+  }): void {
+    const room = CommsRooms.channel(payload.channelId);
+    this.server.to(room).emit(CommsEvents.CHANNEL_CLOSED, payload);
+    this.server.in(room).disconnectSockets(true);
+    this.logger.log(
+      `Channel ${payload.channelId} closed (${payload.reason}); sockets disconnected.`,
+    );
   }
 
   private async handleHandshake(

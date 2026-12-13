@@ -16,10 +16,39 @@ export class CommsRepository {
   // CHANNELS
   // =====================================================================
 
+  /**
+   * Returns the channel only if it is still `status = 'active'`. Used by
+   * `joinChannel` — you cannot join an archived channel.
+   */
   async findChannelByIncident(incidentId: string): Promise<CommChannel | null> {
     const [row] = await queryRows<CommChannel>(
       this.db,
       `SELECT * FROM comm_channel WHERE incident_id = $1::uuid AND status = 'active' LIMIT 1`,
+      [incidentId],
+    );
+    return row || null;
+  }
+
+  /**
+   * Returns the channel regardless of `status`. Used by the incident-end
+   * cleanup handler, because the DB trigger `trg_close_comm_channel`
+   * (migration 016_fix) has already archived the row by the time the
+   * `STATUS_CHANGED` event reaches the application — so filtering on
+   * `status = 'active'` there would always miss.
+   *
+   * If multiple channel rows exist for one incident (shouldn't happen —
+   * `comm_channel` is one-per-incident by convention), returns the most
+   * recent one.
+   */
+  async findChannelByIncidentIncludingArchived(
+    incidentId: string,
+  ): Promise<CommChannel | null> {
+    const [row] = await queryRows<CommChannel>(
+      this.db,
+      `SELECT * FROM comm_channel
+        WHERE incident_id = $1::uuid
+        ORDER BY created_at DESC
+        LIMIT 1`,
       [incidentId],
     );
     return row || null;
@@ -47,7 +76,6 @@ export class CommsRepository {
     return row.id;
   }
 
-  // ADDED THIS:
   async updateCfMeetingId(
     channelId: string,
     cfMeetingId: string,
@@ -61,7 +89,6 @@ export class CommsRepository {
   async findActiveChannelByUser(
     userId: string,
   ): Promise<ActiveChannelResponseDto | null> {
-    // ... (unchanged)
     const [row] = await queryRows<ActiveChannelResponseDto>(
       this.db,
       `SELECT 
@@ -102,6 +129,63 @@ export class CommsRepository {
     return row || null;
   }
 
+  /**
+   * Who can ENTER the channel's listening surface?
+   *
+   * Deliberately WIDER than `canUserCommunicate`. The design is: a peer
+   * who has only been *notified* (not yet committed) can join the channel,
+   * listen to the voice room, and read chat history before deciding
+   * whether to go en_route. Only *talking* (PTT or text) requires
+   * commitment — that's enforced by `canUserCommunicate`.
+   *
+   * Allowed:
+   *   - victim driver
+   *   - responder / admin / super (staff — ADMIN still has a separate CC
+   *     check inside `joinChannel`)
+   *   - peer driver with a live `incident_peer_response` row in any state
+   *     except `stood_down` (they opted out — cannot listen either)
+   *
+   * A driver with no `incident_peer_response` row for this incident cannot
+   * join at all — this is what stops a stranger from listening in.
+   */
+  async canUserJoinChannel(
+    incidentId: string,
+    userId: string,
+    userRole: Role,
+  ): Promise<boolean> {
+    if (['responder', 'admin', 'super'].includes(userRole)) {
+      return true;
+    }
+
+    const [incident] = await queryRows<{ driver_id: string | null }>(
+      this.db,
+      `SELECT driver_id FROM incident WHERE id = $1::uuid`,
+      [incidentId],
+    );
+    if (incident && incident.driver_id === userId) return true;
+
+    const [row] = await queryRows<{ status: string }>(
+      this.db,
+      `SELECT status FROM incident_peer_response
+        WHERE incident_id = $1::uuid AND peer_driver_id = $2::uuid`,
+      [incidentId, userId],
+    );
+    if (!row) return false;
+    return ['notified', 'acknowledged', 'en_route', 'on_scene'].includes(
+      row.status,
+    );
+  }
+
+  /**
+   * Who can TALK in the channel (PTT or text)?
+   *
+   * Deliberately STRICTER than `canUserJoinChannel`. Peers must be
+   * en_route or on_scene before they can request the mic or send a
+   * message — the listen-then-decide flow requires them to observe the
+   * room first, and only commit when they choose to.
+   *
+   * Responders/admins/super and the victim are always allowed.
+   */
   async canUserCommunicate(
     incidentId: string,
     userId: string,
@@ -167,6 +251,25 @@ export class CommsRepository {
       `UPDATE comm_participant SET left_at = now() WHERE channel_id = $1::uuid AND user_id = $2::uuid AND left_at IS NULL`,
       [channelId, userId],
     );
+  }
+
+  /**
+   * Marks every active participant in a channel as having left.
+   * Returns the affected user IDs so the caller can notify them if needed.
+   * Called when the channel is closed (incident RESOLVED / CANCELLED) so
+   * that `isParticipant()` rejects any reconnect attempt.
+   */
+  async markAllParticipantsLeft(channelId: string): Promise<string[]> {
+    const rows = await queryRows<{ user_id: string }>(
+      this.db,
+      `UPDATE comm_participant
+          SET left_at = now()
+        WHERE channel_id = $1::uuid
+          AND left_at IS NULL
+        RETURNING user_id`,
+      [channelId],
+    );
+    return rows.map((r) => r.user_id);
   }
 
   async getParticipants(channelId: string): Promise<ParticipantDto[]> {
@@ -262,6 +365,65 @@ export class CommsRepository {
         );
       }
     });
+  }
+
+  /**
+   * Cancel all pending / active mic rows in a channel (or scoped to one user).
+   * Used when a channel closes (all rows) and when a user leaves (their rows).
+   *
+   * A row that was `speaking` transitions to `declined` with `ended_speaking_at`
+   * stamped so the queue view does not show a ghost speaker. Note this does
+   * NOT promote the next in line — use `releaseMicAtomic` for that when you
+   * actually want the queue to advance.
+   */
+  async cancelPendingMicRequests(
+    channelId: string,
+    userId?: string,
+  ): Promise<void> {
+    const params: unknown[] = [channelId];
+    let userFilter = '';
+    if (userId) {
+      params.push(userId);
+      userFilter = `AND user_id = $2::uuid`;
+    }
+    await this.db.query(
+      `UPDATE comm_radio_queue
+          SET status = 'declined',
+              ended_speaking_at = CASE
+                WHEN status = 'speaking' THEN now()
+                ELSE ended_speaking_at
+              END
+        WHERE channel_id = $1::uuid
+          AND status IN ('requested', 'speaking')
+          ${userFilter}`,
+      params,
+    );
+  }
+
+  /**
+   * Returns the caller's most recent open mic row (requested or speaking),
+   * if any. Used by `leaveChannel` to know whether to release, cancel, or
+   * do nothing before removing them from the roster.
+   */
+  async getActiveMicRequestForUser(
+    channelId: string,
+    userId: string,
+  ): Promise<{ id: string; status: 'requested' | 'speaking' } | null> {
+    const [row] = await queryRows<{
+      id: string;
+      status: 'requested' | 'speaking';
+    }>(
+      this.db,
+      `SELECT id, status
+         FROM comm_radio_queue
+        WHERE channel_id = $1::uuid
+          AND user_id = $2::uuid
+          AND status IN ('requested', 'speaking')
+        ORDER BY requested_at DESC
+        LIMIT 1`,
+      [channelId, userId],
+    );
+    return row ?? null;
   }
 
   async getRadioQueue(channelId: string): Promise<CommRadioQueueView[]> {

@@ -65,6 +65,7 @@ const createRepoMock = () => ({
   findChannelById: jest.fn<SocialCommsChatRepository['findChannelById']>(),
   isParticipant: jest.fn<SocialCommsChatRepository['isParticipant']>(),
   joinChannel: jest.fn<SocialCommsChatRepository['joinChannel']>(),
+  removeParticipant: jest.fn<SocialCommsChatRepository['removeParticipant']>(),
   saveMessage: jest.fn<SocialCommsChatRepository['saveMessage']>(),
   getMessageHistory: jest.fn<SocialCommsChatRepository['getMessageHistory']>(),
 });
@@ -72,6 +73,7 @@ const createRepoMock = () => ({
 const createServiceMock = () => ({
   getMyOperatorLounge: jest.fn<SocialCommsChatService['getMyOperatorLounge']>(),
   joinLounge: jest.fn<SocialCommsChatService['joinLounge']>(),
+  leaveLounge: jest.fn<SocialCommsChatService['leaveLounge']>(),
   sendMessage: jest.fn<SocialCommsChatService['sendMessage']>(),
   getMessages: jest.fn<SocialCommsChatService['getMessages']>(),
 });
@@ -129,6 +131,27 @@ describe('SocialCommsChatController', () => {
       );
 
       await expect(controller.join(CHANNEL_ID, USER_ID)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
+
+  describe('leave', () => {
+    test('should call leaveLounge and return void', async () => {
+      mockService.leaveLounge.mockResolvedValue(undefined);
+
+      const result = await controller.leave(CHANNEL_ID, USER_ID);
+
+      expect(mockService.leaveLounge).toHaveBeenCalledWith(CHANNEL_ID, USER_ID);
+      expect(result).toBeUndefined();
+    });
+
+    test('should propagate service errors', async () => {
+      mockService.leaveLounge.mockRejectedValue(
+        new NotFoundException('Lounge not found.'),
+      );
+
+      await expect(controller.leave(CHANNEL_ID, USER_ID)).rejects.toThrow(
         NotFoundException,
       );
     });
@@ -296,6 +319,59 @@ describe('SocialCommsChatService', () => {
       ).resolves.toBeUndefined();
 
       expect(mockRepo.joinChannel).toHaveBeenCalledWith(CHANNEL_ID, USER_ID);
+    });
+  });
+
+  describe('leaveLounge', () => {
+    test('should throw NotFoundException when the channel does not exist', async () => {
+      mockRepo.findChannelById.mockResolvedValue(null);
+
+      await expect(service.leaveLounge(CHANNEL_ID, USER_ID)).rejects.toThrow(
+        'Lounge not found.',
+      );
+      expect(mockRepo.isParticipant).not.toHaveBeenCalled();
+      expect(mockRepo.removeParticipant).not.toHaveBeenCalled();
+    });
+
+    test('should be a no-op when the user is not a member', async () => {
+      mockRepo.findChannelById.mockResolvedValue(makeLounge());
+      mockRepo.isParticipant.mockResolvedValue(false);
+
+      await expect(
+        service.leaveLounge(CHANNEL_ID, USER_ID),
+      ).resolves.toBeUndefined();
+
+      expect(mockRepo.isParticipant).toHaveBeenCalledWith(CHANNEL_ID, USER_ID);
+      expect(mockRepo.removeParticipant).not.toHaveBeenCalled();
+    });
+
+    test('should remove the participant when they are a member', async () => {
+      mockRepo.findChannelById.mockResolvedValue(makeLounge());
+      mockRepo.isParticipant.mockResolvedValue(true);
+      mockRepo.removeParticipant.mockResolvedValue(undefined);
+
+      await expect(
+        service.leaveLounge(CHANNEL_ID, USER_ID),
+      ).resolves.toBeUndefined();
+
+      expect(mockRepo.removeParticipant).toHaveBeenCalledWith(
+        CHANNEL_ID,
+        USER_ID,
+      );
+    });
+
+    test('is idempotent — a second call after the first is a no-op', async () => {
+      mockRepo.findChannelById.mockResolvedValue(makeLounge());
+      // First call: member → removed
+      mockRepo.isParticipant.mockResolvedValueOnce(true);
+      mockRepo.removeParticipant.mockResolvedValueOnce(undefined);
+      // Second call: no longer a member → no-op
+      mockRepo.isParticipant.mockResolvedValueOnce(false);
+
+      await service.leaveLounge(CHANNEL_ID, USER_ID);
+      await service.leaveLounge(CHANNEL_ID, USER_ID);
+
+      expect(mockRepo.removeParticipant).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -499,6 +575,41 @@ describe('SocialCommsChatRepository', () => {
         expect.stringContaining('ON CONFLICT (channel_id, user_id)'),
         [CHANNEL_ID, USER_ID],
       );
+    });
+  });
+
+  describe('removeParticipant', () => {
+    test('should soft-delete the participant row', async () => {
+      mockDb.query.mockResolvedValue({ rowCount: 1 });
+
+      await repo.removeParticipant(CHANNEL_ID, USER_ID);
+
+      expect(mockDb.query).toHaveBeenCalledTimes(1);
+      expect(mockDb.query).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'UPDATE social_participant SET left_at = now()',
+        ),
+        [CHANNEL_ID, USER_ID],
+      );
+    });
+
+    test('should scope the UPDATE to left_at IS NULL', async () => {
+      mockDb.query.mockResolvedValue({ rowCount: 1 });
+
+      await repo.removeParticipant(CHANNEL_ID, USER_ID);
+
+      expect(mockDb.query).toHaveBeenCalledWith(
+        expect.stringContaining('left_at IS NULL'),
+        [CHANNEL_ID, USER_ID],
+      );
+    });
+
+    test('should be safe when the row is already soft-deleted (rowCount = 0)', async () => {
+      mockDb.query.mockResolvedValue({ rowCount: 0 });
+
+      await expect(
+        repo.removeParticipant(CHANNEL_ID, USER_ID),
+      ).resolves.toBeUndefined();
     });
   });
 
