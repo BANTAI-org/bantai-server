@@ -29,31 +29,31 @@ export class ParticipantDto {
   @ApiProperty()
   name!: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   avatar_url!: string | null;
 
   @ApiProperty()
   role!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'date-time' })
   joined_at!: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   service_provider!: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   service_id!: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   rank!: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   agency!: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   command_center_id!: string | null;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   command_center_name!: string | null;
 }
 
@@ -93,10 +93,10 @@ export class RadioQueueItemDto {
   @ApiProperty()
   user_name!: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   responder_agency!: string | null;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'date-time' })
   requested_at!: string;
 }
 
@@ -107,7 +107,7 @@ export class CommMessageResponseDto {
   @ApiProperty()
   channel_id!: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ type: String, nullable: true })
   sender_id!: string | null;
 
   @ApiProperty()
@@ -116,7 +116,7 @@ export class CommMessageResponseDto {
   @ApiProperty()
   content!: string;
 
-  @ApiProperty()
+  @ApiProperty({ type: String, format: 'date-time' })
   created_at!: string;
 }
 

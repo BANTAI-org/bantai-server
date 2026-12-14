@@ -18,6 +18,7 @@ import {
   ApiQuery,
   ApiResponse,
   ApiBody,
+  getSchemaPath,
 } from '@nestjs/swagger';
 import { JwtGuard } from '../../common/guards/jwt.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -58,7 +59,10 @@ export class CommsController {
   @ApiResponse({
     status: 200,
     description: 'Active channel returned (or null if none)',
-    type: ActiveChannelResponseDto,
+    schema: {
+      nullable: true,
+      allOf: [{ $ref: getSchemaPath(ActiveChannelResponseDto) }],
+    },
   })
   async getActiveChannel(
     @CurrentUser('sub') userId: string,
@@ -87,6 +91,15 @@ export class CommsController {
   @ApiResponse({
     status: 403,
     description: 'Caller is not authorized to join this channel',
+  })
+  @ApiResponse({
+    status: 404,
+    description:
+      'No active comms channel for this incident, or voice channel not initialized',
+  })
+  @ApiResponse({
+    status: 409,
+    description: 'Caller is already responding to another incident',
   })
   async join(
     @Param('incidentId', ParseUUIDPipe) incidentId: string,
@@ -184,6 +197,10 @@ export class CommsController {
     description:
       'User does not have permission to speak, or invalid mode used.',
   })
+  @ApiResponse({
+    status: 404,
+    description: 'Channel or incident context not found',
+  })
   async requestMic(
     @Param('channelId', ParseUUIDPipe) channelId: string,
     @Body() dto: RequestMicDto,
@@ -236,6 +253,7 @@ export class CommsController {
     status: 403,
     description: 'User does not have permission to chat',
   })
+  @ApiResponse({ status: 404, description: 'Channel not found' })
   async sendMessage(
     @Param('channelId', ParseUUIDPipe) channelId: string,
     @Body() dto: SendMessageDto,
@@ -255,6 +273,7 @@ export class CommsController {
     required: false,
     type: Number,
     description: 'Max messages to return (default 50)',
+    schema: { type: 'number', minimum: 1, maximum: 200, default: 50 },
   })
   @ApiResponse({
     status: 200,
