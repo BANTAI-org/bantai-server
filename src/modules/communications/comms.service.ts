@@ -25,6 +25,26 @@ import {
   JoinChannelResponseDto,
 } from './dto/comms.dto';
 
+/**
+ * Drops `null` / `undefined` fields from a plain object before it is
+ * embedded into the Cloudflare RealtimeKit participant record.
+ *
+ * Why: `ParticipantDto` has 7 nullable columns (avatar_url,
+ * service_provider, service_id, rank, agency, command_center_id,
+ * command_center_name). For a victim driver on their own incident, most of
+ * those are NULL — the object handed to `custom_participant_data` is
+ * mostly nulls. Some Cloudflare RealtimeKit versions have been known to
+ * reject or mangle payloads that contain explicit nulls, so we strip them.
+ * Absent keys are indistinguishable from nulls in the CF record anyway.
+ */
+function stripNulls(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== null && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
 @Injectable()
 export class CommsService {
   private readonly logger = new Logger(CommsService.name);
@@ -204,14 +224,30 @@ export class CommsService {
       channel.cf_meeting_id,
       userId,
       displayName,
-      // FIXED: Spread into a plain object literal. Combined with the
-      // `customParticipantData?: object` signature on RealtimeKitService,
-      // this satisfies the type check without needing an index signature
-      // on ParticipantDto.
-      profile ? { ...profile } : undefined,
+      // Strip nulls from the profile before embedding it as
+      // `custom_participant_data`. See the `stripNulls` doc-comment above.
+      profile
+        ? stripNulls(profile as unknown as Record<string, unknown>)
+        : undefined,
     );
 
-    return { channelId: channel.id, authToken, profile };
+    // CRITICAL: `meetingId` MUST be the Cloudflare meeting id, NOT the
+    // Postgres channelId. The RealtimeKit SDK takes both as separate
+    // arguments:
+    //
+    //   meeting.join({ meetingId, authToken })
+    //
+    // Omitting `meetingId` from the response — or having the client pass
+    // `channelId` instead — sends a Postgres UUID that doesn't match the
+    // token's audience, and CF rejects the join server-side. `channelId`
+    // is kept for bookkeeping (DB row id); `meetingId` is what the SDK
+    // actually needs.
+    return {
+      channelId: channel.id,
+      meetingId: channel.cf_meeting_id,
+      authToken,
+      profile,
+    };
   }
 
   async leaveChannel(channelId: string, userId: string): Promise<void> {

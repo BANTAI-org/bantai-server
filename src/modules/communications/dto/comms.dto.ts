@@ -58,8 +58,22 @@ export class ParticipantDto {
 }
 
 export class JoinChannelResponseDto {
-  @ApiProperty()
+  @ApiProperty({
+    description:
+      'Postgres comm_channel id. Stable identifier for this channel. ' +
+      'NOTE: this is NOT the Cloudflare meeting id — use `meetingId` for ' +
+      'the RealtimeKit SDK.',
+  })
   channelId!: string;
+
+  @ApiProperty({
+    description:
+      'Cloudflare RealtimeKit meeting id (`comm_channel.cf_meeting_id`). ' +
+      'Pass this together with `authToken` to the RealtimeKit SDK: ' +
+      '`meeting.join({ meetingId, authToken })`. This is NOT the same ' +
+      'value as `channelId`.',
+  })
+  meetingId!: string;
 
   @ApiProperty()
   authToken!: string;

@@ -1,9 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { DatabaseService } from '../../database/database.service';
 import { RedisService } from '../redis/redis.service';
 import { IncidentRepository } from './incidents.repository';
-import { IncidentCreatedEvent } from './events/incident-events';
+import {
+  type IncidentCreatedEvent,
+  IncidentEvents,
+} from './events/incident-events';
 import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
 import { IncidentSeverity } from './enums/incident-severity.enum';
@@ -23,6 +26,19 @@ export class PeerDispatchService {
     private readonly events: EventEmitter2,
   ) {}
 
+  /**
+   * Triggered by `IncidentService.createIncident` via the event bus.
+   *
+   * NOTE: the `@OnEvent(IncidentEvents.CREATED)` decorator below is
+   * load-bearing. `IncidentService.createIncident` only calls
+   * `events.emit(IncidentEvents.CREATED, event)` — it does NOT inject
+   * PeerDispatchService. Without this subscription, no
+   * `incident_peer_response` rows are ever written and no
+   * `peer.notified` event fires. Remove it and every peer-related
+   * integration test breaks (5 failures: NOTIFIED peer visibility,
+   * peer stand-down on resolve/cancel, victim exclusion, etc.).
+   */
+  @OnEvent(IncidentEvents.CREATED)
   async dispatchPeers(event: IncidentCreatedEvent): Promise<void> {
     try {
       // 1. Eligibility gate. An incident must be a plain ASSIST, not a
