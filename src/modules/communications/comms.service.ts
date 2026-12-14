@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ForbiddenException,
+  ConflictException,
   Logger,
 } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
@@ -21,6 +22,7 @@ import {
   ParticipantDto,
   RadioQueueItemDto,
   ActiveChannelResponseDto,
+  JoinChannelResponseDto,
 } from './dto/comms.dto';
 
 @Injectable()
@@ -42,7 +44,6 @@ export class CommsService {
     );
 
     try {
-      // 1. Create in Postgres
       const channelId = await this.repo.createIncidentChannel(
         event.incidentId,
         channelName,
@@ -51,7 +52,6 @@ export class CommsService {
         `[Comms] Postgres channel created successfully: ${channelId}`,
       );
 
-      // 2. Auto-join the victim to the roster immediately
       if (event.driverId) {
         await this.repo.addParticipant(
           channelId,
@@ -63,7 +63,6 @@ export class CommsService {
         );
       }
 
-      // 3. Create in Cloudflare
       this.logger.log(
         `[Comms] Requesting Cloudflare RealtimeKit meeting for: ${channelName}`,
       );
@@ -72,41 +71,18 @@ export class CommsService {
         `[Comms] Cloudflare meeting created successfully: ${cfMeetingId}`,
       );
 
-      // 4. Save the CF ID to Postgres
       await this.repo.updateCfMeetingId(channelId, cfMeetingId);
       this.logger.log(
         `[Comms] Saved Cloudflare ID to Postgres for channel: ${channelId}`,
       );
     } catch (error) {
-      // Catch the error so it doesn't crash the event emitter
       this.logger.error(
         `[Comms] CRITICAL: Failed to initialize voice channel for incident ${event.incidentId}`,
         error instanceof Error ? error.stack : String(error),
       );
-      // We do NOT throw here. The incident was already created successfully in the DB.
     }
   }
 
-  /**
-   * Closes the comms channel when its incident reaches a terminal state.
-   *
-   * Important: the DB trigger `trg_close_comm_channel` (migration 016_fix)
-   * runs INSIDE the same transaction that flips the incident to RESOLVED /
-   * CANCELLED, so by the time this handler runs, `comm_channel.status` is
-   * already `'archived'`. That is why we use
-   * `findChannelByIncidentIncludingArchived` here — filtering on
-   * `status = 'active'` would return `null` and skip the cleanup.
-   *
-   * The whole handler is idempotent:
-   *   - `cancelPendingMicRequests` only matches rows that are still
-   *     `requested` / `speaking` — no-op if the queue is already cleared.
-   *   - `markAllParticipantsLeft` only touches rows where `left_at IS NULL`.
-   *   - The gateway's `handleChannelClosed` is safe to fire against an
-   *     empty room — `disconnectSockets` on zero sockets does nothing.
-   *
-   * So even if this handler runs twice (duplicate STATUS_CHANGED, retry,
-   * reconciliation job), each side-effect collapses to a no-op.
-   */
   @OnEvent(IncidentEvents.STATUS_CHANGED)
   async handleIncidentStatusChanged(
     event: IncidentStatusChangedEvent,
@@ -129,19 +105,11 @@ export class CommsService {
         return;
       }
 
-      // Order matters: cancel the queue BEFORE removing participants, so a
-      // stale "speaking" row never wins a race against the socket
-      // disconnect below. Then mark everyone left so `isParticipant()`
-      // rejects any reconnect attempt.
       await this.repo.cancelPendingMicRequests(channel.id);
       const affectedUserIds = await this.repo.markAllParticipantsLeft(
         channel.id,
       );
 
-      // Emit unconditionally — even if affectedUserIds is empty, clients
-      // still connected to the room need the frame to tear down their
-      // WebRTC session, and the gateway handler will force-disconnect them.
-      // Emitting on an already-empty room is harmless.
       this.events.emit(CommsEvents.CHANNEL_CLOSED, {
         channelId: channel.id,
         reason:
@@ -154,9 +122,6 @@ export class CommsService {
         `[Comms] Closed channel ${channel.id} for incident ${event.incidentId} (${event.status}); ${affectedUserIds.length} participant(s) removed.`,
       );
     } catch (error) {
-      // Never let the incident pipeline fail because comms cleanup failed.
-      // The DB trigger already archived the channel; everything below is
-      // best-effort follow-through.
       this.logger.error(
         `[Comms] Failed to close channel for incident ${event.incidentId}`,
         error instanceof Error ? error.stack : String(error),
@@ -170,46 +135,37 @@ export class CommsService {
     return this.repo.findActiveChannelByUser(userId);
   }
 
-  /**
-   * Enter the channel's listening surface.
-   *
-   * Entry (`canUserJoinChannel`) is deliberately broader than talking
-   * (`canUserCommunicate`). The design is that a peer who has only been
-   * *notified* (or acknowledged) may join, listen, and read chat history
-   * before deciding whether to go en_route. Only when they flip to
-   * en_route can they request PTT or send chat — that's enforced later
-   * inside requestMic / sendMessage.
-   *
-   * ADMIN additionally requires the incident's claimant or escalation to
-   * belong to the same command center. SUPER has no such gate (break-glass
-   * role). Victim and RESPONDER are admitted by `canUserJoinChannel`.
-   */
   async joinChannel(
     incidentId: string,
     userId: string,
     userRole: Role,
     displayName: string,
-  ): Promise<{ channelId: string; authToken: string }> {
+  ): Promise<JoinChannelResponseDto> {
     const channel = await this.repo.findChannelByIncident(incidentId);
     if (!channel) {
       throw new NotFoundException('No active comms channel for this incident');
     }
 
-    // Generic entry gate: victim, staff, or a peer with a live
-    // peer_response row (notified/acknowledged/en_route/on_scene).
-    // Strangers and stood_down peers are rejected here.
     const canJoin = await this.repo.canUserJoinChannel(
       incidentId,
       userId,
       userRole,
     );
     if (!canJoin) {
+      const busyIncidentId = await this.repo.findActiveCommitmentElsewhere(
+        userId,
+        incidentId,
+      );
+      if (busyIncidentId) {
+        throw new ConflictException(
+          'You are already responding to another incident. Stand down there before joining another channel.',
+        );
+      }
       throw new ForbiddenException(
         'You are not authorized to join this incident comms channel.',
       );
     }
 
-    // ADMIN additionally scoped to the CC that owns the incident.
     if (userRole === Role.ADMIN) {
       const isAuthorized = await this.repo.isAdminAuthorizedForIncident(
         incidentId,
@@ -230,33 +186,34 @@ export class CommsService {
       commsRole = CommParticipantRole.OBSERVER;
     }
 
-    // Safe to call even if they were already auto-added (uses ON CONFLICT DO UPDATE)
     await this.repo.addParticipant(channel.id, userId, commsRole);
 
     if (!channel.cf_meeting_id) {
       throw new NotFoundException('Voice channel not initialized');
     }
 
+    const rawProfile = await this.repo.getUserRichProfile(userId, channel.id);
+    const profile: ParticipantDto | undefined = rawProfile
+      ? {
+          ...rawProfile,
+          joined_at: new Date(rawProfile.joined_at).toISOString(),
+        }
+      : undefined;
+
     const authToken = await this.realtimeKit.generateParticipantToken(
       channel.cf_meeting_id,
       userId,
       displayName,
+      // FIXED: Spread into a plain object literal. Combined with the
+      // `customParticipantData?: object` signature on RealtimeKitService,
+      // this satisfies the type check without needing an index signature
+      // on ParticipantDto.
+      profile ? { ...profile } : undefined,
     );
 
-    return { channelId: channel.id, authToken };
+    return { channelId: channel.id, authToken, profile };
   }
 
-  /**
-   * Explicit "leave channel" flow. Idempotent — calling it when the user
-   * is not a participant is a no-op. Called from `POST /comms/:id/leave`.
-   *
-   * Mic cleanup rules:
-   *   - If the user is currently `speaking`, call `releaseMicAtomic` so the
-   *     next in line is promoted (same as tapping "release mic").
-   *   - Then call `cancelPendingMicRequests(channelId, userId)` to clean up
-   *     any additional stacked requests the user may have.
-   *   - If the user has no mic rows, no queue event is emitted.
-   */
   async leaveChannel(channelId: string, userId: string): Promise<void> {
     const channel = await this.repo.getChannelById(channelId);
     if (!channel) {
@@ -265,8 +222,6 @@ export class CommsService {
 
     const isMember = await this.repo.isParticipant(channelId, userId);
     if (!isMember) {
-      // Already left, or never joined. Either way the user's intent (not be
-      // in the channel) is satisfied.
       return;
     }
 
@@ -279,7 +234,6 @@ export class CommsService {
       if (micRequest.status === 'speaking') {
         await this.repo.releaseMicAtomic(channelId, micRequest.id);
       }
-      // Always clean up any other open rows this user may have accumulated.
       await this.repo.cancelPendingMicRequests(channelId, userId);
     }
 
@@ -325,23 +279,6 @@ export class CommsService {
     }));
   }
 
-  /**
-   * Requests the microphone. Two modes:
-   *   - PTT: push-to-talk. Everyone admitted to the channel may use it
-   *     (subject to `canUserCommunicate` — peers must be en_route/on_scene).
-   *   - OPEN_MIC: hands-free. Reserved for the victim driver and for
-   *     responders / admins / super users. Peer drivers are PTT-only —
-   *     they cannot request OPEN_MIC.
-   *
-   * Priority ladder:
-   *   - victim                → 200
-   *   - responder/admin/super → 100
-   *   - peer                  → 10
-   * Priority determines pre-emption order in the queue view (higher wins;
-   * ties broken by requested_at ASC). PTT and OPEN_MIC share the same
-   * ladder — the mode only affects whether the request is allowed at all,
-   * not where it sits in the queue.
-   */
   async requestMic(
     channelId: string,
     userId: string,
@@ -377,11 +314,6 @@ export class CommsService {
       userRole === Role.ADMIN ||
       userRole === Role.SUPER;
 
-    // Design: victim driver is always OPEN_MIC (regardless of threat
-    // category), responders/admins/super are OPEN_MIC, peer drivers are
-    // PTT-only. `canUserCommunicate` above already restricts peers to
-    // en_route/on_scene, so the only callers that fail this gate are
-    // peers attempting OPEN_MIC — which is exactly the intent.
     if (mode === 'OPEN_MIC' && !isVictim && !isResponder) {
       throw new ForbiddenException(
         'Open Mic is only permitted for the victim and responders.',

@@ -1,18 +1,60 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty, IsString } from 'class-validator'; // <-- ADD THIS
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsString, IsNotEmpty, IsIn } from 'class-validator';
 
 export class JoinChannelDto {
-  @ApiProperty({ example: 'JOY-0871' })
-  @IsString() // <-- ADD THIS
-  @IsNotEmpty() // <-- ADD THIS
+  @ApiProperty({ example: 'Juan Cruz' })
+  @IsString()
+  @IsNotEmpty()
   displayName!: string;
 }
 
 export class SendMessageDto {
-  @ApiProperty({ example: 'I am approaching the scene.' })
-  @IsString() // <-- ADD THIS
-  @IsNotEmpty() // <-- ADD THIS
+  @ApiProperty({ example: 'Copy that.' })
+  @IsString()
+  @IsNotEmpty()
   content!: string;
+}
+
+export class RequestMicDto {
+  @ApiProperty({ enum: ['PTT', 'OPEN_MIC'], example: 'PTT' })
+  @IsString()
+  @IsIn(['PTT', 'OPEN_MIC'])
+  mode!: 'PTT' | 'OPEN_MIC';
+}
+
+export class ParticipantDto {
+  @ApiProperty()
+  id!: string;
+
+  @ApiProperty()
+  name!: string;
+
+  @ApiPropertyOptional()
+  avatar_url!: string | null;
+
+  @ApiProperty()
+  role!: string;
+
+  @ApiProperty()
+  joined_at!: string;
+
+  @ApiPropertyOptional()
+  service_provider!: string | null;
+
+  @ApiPropertyOptional()
+  service_id!: string | null;
+
+  @ApiPropertyOptional()
+  rank!: string | null;
+
+  @ApiPropertyOptional()
+  agency!: string | null;
+
+  @ApiPropertyOptional()
+  command_center_id!: string | null;
+
+  @ApiPropertyOptional()
+  command_center_name!: string | null;
 }
 
 export class JoinChannelResponseDto {
@@ -21,82 +63,15 @@ export class JoinChannelResponseDto {
 
   @ApiProperty()
   authToken!: string;
-}
 
-export class ParticipantDto {
-  @ApiProperty({ example: '123e4567-e89b-12d3-a456-426614174000' })
-  id!: string;
-
-  @ApiProperty({ example: 'Juan Dela Cruz' })
-  name!: string;
-
-  @ApiProperty({
-    type: String,
-    example: 'https://...',
-    nullable: true,
-    required: false,
+  @ApiPropertyOptional({
+    type: ParticipantDto,
+    description:
+      'Rich UI profile data for the connecting user. Mirrors what the ' +
+      'RealtimeKit token embeds so the frontend can render identity ' +
+      'immediately without a follow-up /participants call.',
   })
-  avatar_url!: string | null;
-
-  @ApiProperty({ enum: ['observer', 'responder', 'peer'] })
-  role!: string;
-
-  @ApiProperty({ example: '2026-11-17T08:00:00.000Z' })
-  joined_at!: string;
-
-  @ApiProperty({
-    type: String,
-    example: 'angkas',
-    nullable: true,
-    required: false,
-    description: 'Only for peers',
-  })
-  service_provider?: string | null;
-
-  @ApiProperty({
-    type: String,
-    example: 'DRV-12345',
-    nullable: true,
-    required: false,
-    description: 'Only for peers',
-  })
-  service_id?: string | null;
-
-  @ApiProperty({
-    type: String,
-    example: 'PCPT',
-    nullable: true,
-    required: false,
-    description: 'Only for responders',
-  })
-  rank?: string | null;
-
-  @ApiProperty({
-    type: String,
-    example: 'police',
-    nullable: true,
-    required: false,
-    description: 'Only for responders',
-  })
-  agency?: string | null;
-
-  @ApiProperty({
-    type: String,
-    example: 'uuid',
-    nullable: true,
-    required: false,
-    description: 'Only for responders',
-  })
-  command_center_id?: string | null;
-
-  @ApiProperty({
-    type: String,
-    example: 'Station 5',
-    nullable: true,
-    required: false,
-    description: 'Only for responders',
-  })
-  command_center_name?: string | null;
+  profile?: ParticipantDto;
 }
 
 export class RadioQueueItemDto {
@@ -104,22 +79,21 @@ export class RadioQueueItemDto {
   queue_id!: string;
 
   @ApiProperty()
-  user_id!: string;
+  channel_id!: string;
 
   @ApiProperty()
-  user_name!: string;
-
-  @ApiProperty({ enum: ['requested', 'speaking'] })
   status!: string;
 
   @ApiProperty()
   priority!: number;
 
-  @ApiProperty({
-    type: String,
-    nullable: true,
-    required: false,
-  })
+  @ApiProperty()
+  user_id!: string;
+
+  @ApiProperty()
+  user_name!: string;
+
+  @ApiPropertyOptional()
   responder_agency!: string | null;
 
   @ApiProperty()
@@ -133,10 +107,10 @@ export class CommMessageResponseDto {
   @ApiProperty()
   channel_id!: string;
 
-  @ApiProperty()
-  sender_id!: string;
+  @ApiPropertyOptional()
+  sender_id!: string | null;
 
-  @ApiProperty({ enum: ['text', 'system_alert', 'location_share'] })
+  @ApiProperty()
   type!: string;
 
   @ApiProperty()
@@ -147,26 +121,15 @@ export class CommMessageResponseDto {
 }
 
 export class ActiveChannelResponseDto {
-  @ApiProperty({ example: 'uuid' })
+  @ApiProperty()
   channel_id!: string;
 
-  @ApiProperty({ example: 'uuid' })
+  @ApiProperty()
   incident_id!: string;
 
-  @ApiProperty({ example: 'Incident 8a3f - COLLISION' })
+  @ApiProperty()
   channel_name!: string;
 
-  @ApiProperty({ example: 'ON_SCENE' })
+  @ApiProperty()
   incident_status!: string;
-}
-
-export class RequestMicDto {
-  @ApiProperty({
-    enum: ['PTT', 'OPEN_MIC'],
-    example: 'PTT',
-    description:
-      'Open Mic is strictly reserved for victims of a HAZARD (e.g., gun/blade) to allow hands-free communication.',
-  })
-  @IsEnum(['PTT', 'OPEN_MIC']) // <-- ADD THIS
-  mode!: 'PTT' | 'OPEN_MIC';
 }

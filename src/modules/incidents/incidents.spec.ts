@@ -7,6 +7,7 @@
  * - TrackingService: snapshot computation, claimant map, GPS ping handling
  * - IncidentGateway: room routing, auth middleware, connection handling, rich payloads
  * - IncidentReportController: actor building and service delegation
+ * - IncidentService: recordPeerResponse (commitment gate)
  */
 
 import {
@@ -29,6 +30,7 @@ import { PeerDispatchService } from './peer-dispatch.service';
 import { TrackingService } from './incident-tracking.service';
 import { IncidentGateway } from './incidents.gateway';
 import { IncidentReportController } from './incidents-report.controller';
+import { IncidentService } from './incidents.service';
 import { EscalationReason } from './enums/escalation-reason.enum';
 import { IncidentStatus } from './enums/incident-status.enum';
 import { IncidentSeverity } from './enums/incident-severity.enum';
@@ -36,6 +38,7 @@ import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
 import { ThreatType } from './enums/threat-type.enum';
 import { TriggerSource } from './enums/trigger-source.enum';
+import { PeerResponseStatus } from './enums/peer-response-status.enum';
 import { IncidentEvents, ReportEvents, Rooms } from './events/incident-events';
 import type {
   IncidentCreatedEvent,
@@ -44,6 +47,7 @@ import type {
   IncidentStatusChangedEvent,
   ReportStatusChangedEvent,
 } from './events/incident-events';
+import type { IncidentEntity } from './interfaces/incident-entity.interface';
 import { isPeerHelpEligible } from './utils/peer-help-policy.util';
 import { queryRows } from '../../common/utils/cursor-pagination-helper.util';
 import type { CreateIncidentReportDto } from './dto/create-incident-report.dto';
@@ -261,7 +265,6 @@ describe('SlaSweeperService', () => {
 describe('PeerDispatchService', () => {
   const location = { latitude: 14.6, longitude: 121.0 };
 
-  // 🚨 FIX: Use the rich event factory
   const event = makeRichEvent({
     threatType: ThreatType.OTHER,
     threatCategory: ThreatCategory.ASSIST,
@@ -374,7 +377,6 @@ describe('PeerDispatchService', () => {
       [INCIDENT_ID, ['drv-1', 'drv-3'], [100, 2500]],
     );
 
-    // 🚨 FIX: Ensure we pass the rich `incident` payload down to the gateway
     expect(events.emit).toHaveBeenCalledWith('peer.notified', {
       incidentId: INCIDENT_ID,
       nearbyDrivers: [nearby[0], nearby[2]],
@@ -539,7 +541,6 @@ describe('TrackingService', () => {
       expect(result?.is_live).toBe(true);
       expect(result?.distance_meters).toBeGreaterThan(100);
       expect(result?.distance_meters).toBeLessThan(125);
-      // ~111 m at 8.33 m/s is about 13 s
       expect(result?.eta_seconds).toBeGreaterThan(10);
       expect(result?.eta_seconds).toBeLessThan(16);
       expect(result?.last_seen_at).toEqual(expect.any(String));
@@ -636,7 +637,6 @@ describe('TrackingService', () => {
 
     test('self-heals a stale claimant entry without emitting', async () => {
       redisRaw.hget.mockResolvedValue(INCIDENT_ID);
-      // Someone else holds the claim now
       queryRowsMock.mockResolvedValue([
         claimedRow({ claimed_by_id: 'someone-else' }),
       ]);
@@ -844,7 +844,6 @@ describe('IncidentGateway', () => {
     });
 
     test('peer.notified sends one incident.peer_nearby per driver', () => {
-      // 🚨 FIX: Provide the full `incident` payload
       const mockIncident = makeRichEvent({ incidentId: INCIDENT_ID });
 
       gateway.onPeerNotified({
@@ -859,7 +858,6 @@ describe('IncidentGateway', () => {
       expect(server.to).toHaveBeenCalledTimes(2);
       expect(server.to).toHaveBeenNthCalledWith(1, [Rooms.user('drv-1')]);
 
-      // 🚨 FIX: Assert that it spreads the mock incident data + distance
       expect(emit).toHaveBeenNthCalledWith(1, 'incident.peer_nearby', {
         ...mockIncident,
         distanceMeters: 120,
@@ -1248,5 +1246,109 @@ describe('IncidentReportController', () => {
       'admin-1',
       'add photos',
     );
+  });
+});
+
+/* =====================================================================
+ * INCIDENT SERVICE (NEW METHOD: recordPeerResponse)
+ * ===================================================================== */
+
+describe('IncidentService', () => {
+  const TEST_INCIDENT_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const TEST_PEER_ID = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+
+  const mockOpenIncident: Partial<IncidentEntity> = {
+    id: TEST_INCIDENT_ID,
+    status: IncidentStatus.DISPATCHING,
+    threat_category: ThreatCategory.ASSIST,
+    threat_level: ThreatLevel.CLEAR,
+    severity: IncidentSeverity.MINOR,
+    threat_type: ThreatType.OTHER,
+  };
+
+  let service: IncidentService;
+  let incidentRepo: {
+    findIncidentById: AsyncMock;
+    findActiveCommitmentElsewhere: AsyncMock;
+    recordPeerResponse: AsyncMock;
+    findIncidentByIdRich: AsyncMock;
+  };
+  let reportRepo: Record<string, unknown>;
+  let trackingService: Record<string, unknown>;
+  let events: { emit: jest.Mock };
+
+  beforeEach(() => {
+    incidentRepo = {
+      findIncidentById: jest.fn<AsyncFn>(),
+      findActiveCommitmentElsewhere: jest.fn<AsyncFn>(),
+      recordPeerResponse: jest.fn<AsyncFn>(),
+      findIncidentByIdRich: jest.fn<AsyncFn>(),
+    };
+    reportRepo = {}; // not used for peer response
+    trackingService = {}; // not used for peer response
+    events = { emit: jest.fn() };
+
+    service = new IncidentService(
+      incidentRepo as unknown as ConstructorParameters<
+        typeof IncidentService
+      >[0],
+      reportRepo as unknown as ConstructorParameters<typeof IncidentService>[1],
+      trackingService as unknown as ConstructorParameters<
+        typeof IncidentService
+      >[2],
+      events as unknown as EventEmitter2,
+    );
+  });
+
+  test('recordPeerResponse rejects en_route when peer is committed to another incident', async () => {
+    incidentRepo.findIncidentById.mockResolvedValue(mockOpenIncident);
+    incidentRepo.findActiveCommitmentElsewhere.mockResolvedValue(
+      'other-incident-id',
+    );
+    (isPeerHelpEligible as jest.Mock).mockReturnValue(true);
+
+    await expect(
+      service.recordPeerResponse(
+        TEST_INCIDENT_ID,
+        TEST_PEER_ID,
+        PeerResponseStatus.EN_ROUTE,
+      ),
+    ).rejects.toThrow(
+      'You are already responding to another incident. Stand down there before responding to this one.',
+    );
+    expect(incidentRepo.recordPeerResponse).not.toHaveBeenCalled();
+  });
+
+  test('recordPeerResponse allows en_route on the incident the peer is already committed to', async () => {
+    incidentRepo.findIncidentById.mockResolvedValue(mockOpenIncident);
+    incidentRepo.findActiveCommitmentElsewhere.mockResolvedValue(null); // excluded current incident
+    (isPeerHelpEligible as jest.Mock).mockReturnValue(true);
+    incidentRepo.recordPeerResponse.mockResolvedValue(true);
+    incidentRepo.findIncidentByIdRich.mockResolvedValue(mockOpenIncident);
+
+    await expect(
+      service.recordPeerResponse(
+        TEST_INCIDENT_ID,
+        TEST_PEER_ID,
+        PeerResponseStatus.EN_ROUTE,
+      ),
+    ).resolves.toBeUndefined();
+    expect(incidentRepo.recordPeerResponse).toHaveBeenCalled();
+  });
+
+  test('recordPeerResponse does not run the commitment gate for non-physical statuses', async () => {
+    incidentRepo.findIncidentById.mockResolvedValue(mockOpenIncident);
+    (isPeerHelpEligible as jest.Mock).mockReturnValue(true);
+    incidentRepo.recordPeerResponse.mockResolvedValue(true);
+    incidentRepo.findIncidentByIdRich.mockResolvedValue(mockOpenIncident);
+
+    await service.recordPeerResponse(
+      TEST_INCIDENT_ID,
+      TEST_PEER_ID,
+      PeerResponseStatus.ACKNOWLEDGED,
+    );
+
+    expect(incidentRepo.findActiveCommitmentElsewhere).not.toHaveBeenCalled();
+    expect(incidentRepo.recordPeerResponse).toHaveBeenCalled();
   });
 });

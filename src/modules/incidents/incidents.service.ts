@@ -348,6 +348,34 @@ export class IncidentService {
       );
     }
 
+    // Single-commitment gate: a peer can only be physically responding
+    // (en_route / on_scene) to ONE incident at a time. This pairs with the
+    // join gate in CommsRepository.canUserJoinChannel — a peer who is
+    // en_route to A cannot become en_route to B, and therefore cannot reach
+    // B's channel either. DB state and channel state stay consistent by
+    // construction.
+    //
+    // Excludes the current incident on purpose: updating the peer's own
+    // status on the incident they are already committed to (e.g.
+    // en_route → on_scene on A) is allowed. Only cross-incident commitment
+    // is blocked.
+    //
+    // 'notified', 'acknowledged' and 'stood_down' transitions are never
+    // gated here — only en_route / on_scene transitions consume the
+    // single-commitment slot.
+    if (isPhysicalPeerResponse(status)) {
+      const busyIncidentId =
+        await this.incidentRepository.findActiveCommitmentElsewhere(
+          peerDriverId,
+          incidentId,
+        );
+      if (busyIncidentId) {
+        throw new ConflictException(
+          'You are already responding to another incident. Stand down there before responding to this one.',
+        );
+      }
+    }
+
     const ok = await this.incidentRepository.recordPeerResponse(
       incidentId,
       peerDriverId,
@@ -365,7 +393,7 @@ export class IncidentService {
       const event: IncidentPeerRespondedEvent = {
         ...this.base(emitPayload),
         peerDriverId,
-        peerStatus: status, // 🚨 Renamed from `status` to `peerStatus`
+        peerStatus: status, // Renamed from `status` to `peerStatus`
       };
       this.events.emit(IncidentEvents.PEER_RESPONDED, event);
     });

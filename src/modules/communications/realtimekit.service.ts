@@ -5,10 +5,6 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
-/**
- * UPDATED: Cloudflare RealtimeKit returns the payload inside a "data" key,
- * not a "result" key.
- */
 interface CloudflareApiResponse<T> {
   success: boolean;
   data: T;
@@ -64,7 +60,6 @@ export class RealtimeKitService {
       );
     }
 
-    // UPDATED: Accessing json.data.id
     if (!json.data || !json.data.id) {
       this.logger.error(
         '🔴 CLOUDFLARE RETURNED INVALID FORMAT:',
@@ -82,7 +77,20 @@ export class RealtimeKitService {
     meetingId: string,
     userId: string,
     userName: string,
+    // FIXED: `object` (not `Record<string, unknown>`) so class instances
+    // like ParticipantDto can be passed without needing an index signature.
+    customParticipantData?: object,
   ): Promise<string> {
+    const body: Record<string, unknown> = {
+      name: userName,
+      preset_name: 'voice_preset',
+      custom_participant_id: userId,
+    };
+
+    if (customParticipantData) {
+      body.custom_participant_data = customParticipantData;
+    }
+
     const response = await fetch(
       `${this.baseUrl}/meetings/${meetingId}/participants`,
       {
@@ -91,11 +99,7 @@ export class RealtimeKitService {
           Authorization: `Bearer ${this.apiToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          name: userName,
-          preset_name: 'voice_preset',
-          custom_participant_id: userId,
-        }),
+        body: JSON.stringify(body),
       },
     );
 
@@ -108,10 +112,10 @@ export class RealtimeKitService {
         `🔴 CLOUDFLARE TOKEN ERROR for ${userId}:`,
         JSON.stringify(json, null, 2),
       );
+      this.logger.error(`Sent body:`, JSON.stringify(body, null, 2));
       throw new InternalServerErrorException('Failed to join voice channel');
     }
 
-    // UPDATED: Accessing json.data.token
     if (!json.data || !json.data.token) {
       this.logger.error(
         `🔴 CLOUDFLARE RETURNED INVALID TOKEN FORMAT:`,

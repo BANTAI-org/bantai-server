@@ -16,10 +16,6 @@ export class CommsRepository {
   // CHANNELS
   // =====================================================================
 
-  /**
-   * Returns the channel only if it is still `status = 'active'`. Used by
-   * `joinChannel` — you cannot join an archived channel.
-   */
   async findChannelByIncident(incidentId: string): Promise<CommChannel | null> {
     const [row] = await queryRows<CommChannel>(
       this.db,
@@ -29,17 +25,6 @@ export class CommsRepository {
     return row || null;
   }
 
-  /**
-   * Returns the channel regardless of `status`. Used by the incident-end
-   * cleanup handler, because the DB trigger `trg_close_comm_channel`
-   * (migration 016_fix) has already archived the row by the time the
-   * `STATUS_CHANGED` event reaches the application — so filtering on
-   * `status = 'active'` there would always miss.
-   *
-   * If multiple channel rows exist for one incident (shouldn't happen —
-   * `comm_channel` is one-per-incident by convention), returns the most
-   * recent one.
-   */
   async findChannelByIncidentIncludingArchived(
     incidentId: string,
   ): Promise<CommChannel | null> {
@@ -129,25 +114,22 @@ export class CommsRepository {
     return row || null;
   }
 
-  /**
-   * Who can ENTER the channel's listening surface?
-   *
-   * Deliberately WIDER than `canUserCommunicate`. The design is: a peer
-   * who has only been *notified* (not yet committed) can join the channel,
-   * listen to the voice room, and read chat history before deciding
-   * whether to go en_route. Only *talking* (PTT or text) requires
-   * commitment — that's enforced by `canUserCommunicate`.
-   *
-   * Allowed:
-   *   - victim driver
-   *   - responder / admin / super (staff — ADMIN still has a separate CC
-   *     check inside `joinChannel`)
-   *   - peer driver with a live `incident_peer_response` row in any state
-   *     except `stood_down` (they opted out — cannot listen either)
-   *
-   * A driver with no `incident_peer_response` row for this incident cannot
-   * join at all — this is what stops a stranger from listening in.
-   */
+  async findActiveCommitmentElsewhere(
+    peerDriverId: string,
+    excludeIncidentId: string,
+  ): Promise<string | null> {
+    const [row] = await queryRows<{ incident_id: string }>(
+      this.db,
+      `SELECT incident_id FROM incident_peer_response
+        WHERE peer_driver_id = $1::uuid
+          AND incident_id <> $2::uuid
+          AND status IN ('en_route', 'on_scene')
+        LIMIT 1`,
+      [peerDriverId, excludeIncidentId],
+    );
+    return row?.incident_id ?? null;
+  }
+
   async canUserJoinChannel(
     incidentId: string,
     userId: string,
@@ -171,21 +153,21 @@ export class CommsRepository {
       [incidentId, userId],
     );
     if (!row) return false;
-    return ['notified', 'acknowledged', 'en_route', 'on_scene'].includes(
-      row.status,
+    if (
+      !['notified', 'acknowledged', 'en_route', 'on_scene'].includes(row.status)
+    ) {
+      return false;
+    }
+
+    const busyIncidentId = await this.findActiveCommitmentElsewhere(
+      userId,
+      incidentId,
     );
+    if (busyIncidentId) return false;
+
+    return true;
   }
 
-  /**
-   * Who can TALK in the channel (PTT or text)?
-   *
-   * Deliberately STRICTER than `canUserJoinChannel`. Peers must be
-   * en_route or on_scene before they can request the mic or send a
-   * message — the listen-then-decide flow requires them to observe the
-   * room first, and only commit when they choose to.
-   *
-   * Responders/admins/super and the victim are always allowed.
-   */
   async canUserCommunicate(
     incidentId: string,
     userId: string,
@@ -253,12 +235,6 @@ export class CommsRepository {
     );
   }
 
-  /**
-   * Marks every active participant in a channel as having left.
-   * Returns the affected user IDs so the caller can notify them if needed.
-   * Called when the channel is closed (incident RESOLVED / CANCELLED) so
-   * that `isParticipant()` rejects any reconnect attempt.
-   */
   async markAllParticipantsLeft(channelId: string): Promise<string[]> {
     const rows = await queryRows<{ user_id: string }>(
       this.db,
@@ -299,6 +275,44 @@ export class CommsRepository {
     );
   }
 
+  /**
+   * Fetches the rich UI profile of a single user.
+   * Joins `comm_participant` to get the DB-authoritative `joined_at` and `role`
+   * for this specific channel, preventing fabricated timestamps in the UI.
+   */
+  async getUserRichProfile(
+    userId: string,
+    channelId: string,
+  ): Promise<(Omit<ParticipantDto, 'joined_at'> & { joined_at: Date }) | null> {
+    const [row] = await queryRows<
+      Omit<ParticipantDto, 'joined_at'> & { joined_at: Date }
+    >(
+      this.db,
+      `SELECT
+         u.id,
+         TRIM(u.f_name || ' ' || u.l_name) AS name,
+         u.avatar_url,
+         cp.role,
+         cp.joined_at,
+         dp.service_provider,
+         dp.service_id,
+         rp.rank,
+         rp.agency,
+         cc.id AS command_center_id,
+         cc.name AS command_center_name
+       FROM user_account u
+       LEFT JOIN d_profile dp ON dp.user_id = u.id
+       LEFT JOIN r_profile rp ON rp.user_id = u.id
+       LEFT JOIN command_center cc ON cc.id = u.command_center_id
+       LEFT JOIN comm_participant cp
+              ON cp.channel_id = $2::uuid AND cp.user_id = u.id
+       WHERE u.id = $1::uuid AND u.deleted_at IS NULL
+       LIMIT 1`,
+      [userId, channelId],
+    );
+    return row || null;
+  }
+
   // =====================================================================
   // RADIO QUEUE (PUSH-TO-TALK)
   // =====================================================================
@@ -313,8 +327,8 @@ export class CommsRepository {
         channelId,
       ]);
 
-      const speaker = await client.query(
-        `SELECT id FROM comm_radio_queue WHERE channel_id = $1::uuid AND status = 'speaking' LIMIT 1`,
+      const speaker = await client.query<{ id: string; priority: number }>(
+        `SELECT id, priority FROM comm_radio_queue WHERE channel_id = $1::uuid AND status = 'speaking' LIMIT 1`,
         [channelId],
       );
 
@@ -326,6 +340,19 @@ export class CommsRepository {
       );
 
       if (speaker.rowCount === 0) {
+        await client.query(
+          `UPDATE comm_radio_queue 
+           SET status = 'speaking', started_speaking_at = now() 
+           WHERE id = $1::uuid`,
+          [rows[0].id],
+        );
+      } else if (priority > speaker.rows[0].priority) {
+        await client.query(
+          `UPDATE comm_radio_queue 
+           SET status = 'requested', ended_speaking_at = now()
+           WHERE id = $1::uuid`,
+          [speaker.rows[0].id],
+        );
         await client.query(
           `UPDATE comm_radio_queue 
            SET status = 'speaking', started_speaking_at = now() 
@@ -367,15 +394,6 @@ export class CommsRepository {
     });
   }
 
-  /**
-   * Cancel all pending / active mic rows in a channel (or scoped to one user).
-   * Used when a channel closes (all rows) and when a user leaves (their rows).
-   *
-   * A row that was `speaking` transitions to `declined` with `ended_speaking_at`
-   * stamped so the queue view does not show a ghost speaker. Note this does
-   * NOT promote the next in line — use `releaseMicAtomic` for that when you
-   * actually want the queue to advance.
-   */
   async cancelPendingMicRequests(
     channelId: string,
     userId?: string,
@@ -400,11 +418,6 @@ export class CommsRepository {
     );
   }
 
-  /**
-   * Returns the caller's most recent open mic row (requested or speaking),
-   * if any. Used by `leaveChannel` to know whether to release, cancel, or
-   * do nothing before removing them from the roster.
-   */
   async getActiveMicRequestForUser(
     channelId: string,
     userId: string,
@@ -476,10 +489,8 @@ export class CommsRepository {
          LEFT JOIN user_account claimant ON claimant.id = i.claimed_by_id
          WHERE i.id = $1::uuid
            AND (
-             -- Condition A: The claimant belongs to the same Command Center as the Admin
              claimant.command_center_id = (SELECT command_center_id FROM user_account WHERE id = $2::uuid)
              OR
-             -- Condition B: The incident was escalated to the Admin's Command Center
              EXISTS (
                SELECT 1 FROM incident_escalation e
                WHERE e.incident_id = i.id

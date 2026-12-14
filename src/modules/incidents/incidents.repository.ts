@@ -1332,4 +1332,35 @@ export class IncidentRepository {
   ): Promise<Map<string, IncidentResponderBrief>> {
     return this.findResponderBriefs(responderIds);
   }
+
+  /**
+   * Returns the incident ID the peer is currently COMMITTED to (status
+   * `en_route` or `on_scene`), excluding the incident being queried.
+   *
+   * `null` means the peer has no other active commitment.
+   *
+   * Used by `IncidentService.recordPeerResponse` to enforce the
+   * single-commitment rule: a peer cannot become en_route / on_scene on
+   * incident B while already committed to incident A. They must stand
+   * down from A first.
+   *
+   * Mirrors `CommsRepository.findActiveCommitmentElsewhere` — the two
+   * repositories enforce the same invariant from different sides of the
+   * pipeline (state write vs. channel join).
+   */
+  async findActiveCommitmentElsewhere(
+    peerDriverId: string,
+    excludeIncidentId: string,
+  ): Promise<string | null> {
+    const [row] = await queryRows<{ incident_id: string }>(
+      this.db,
+      `SELECT incident_id FROM incident_peer_response
+        WHERE peer_driver_id = $1::uuid
+          AND incident_id <> $2::uuid
+          AND status IN ('en_route', 'on_scene')
+        LIMIT 1`,
+      [peerDriverId, excludeIncidentId],
+    );
+    return row?.incident_id ?? null;
+  }
 }
