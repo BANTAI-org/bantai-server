@@ -1,16 +1,16 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
-import { RedisService, NearbyUser } from '../redis/redis.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DatabaseService } from '../../database/database.service';
+import { RedisService } from '../redis/redis.service';
 import { IncidentRepository } from './incidents.repository';
-import {
-  type IncidentCreatedEvent,
-  IncidentEvents,
-} from './events/incident-events';
-import { isPeerHelpEligible } from './utils/peer-help-policy.util';
-import { IncidentSeverity } from './enums/incident-severity.enum';
+import { IncidentCreatedEvent } from './events/incident-events';
 import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
+import { IncidentSeverity } from './enums/incident-severity.enum';
+import { isPeerHelpEligible } from './utils/peer-help-policy.util';
+
+const SEARCH_RADIUS_METERS = 3000;
+const SEARCH_LIMIT = 50;
 
 @Injectable()
 export class PeerDispatchService {
@@ -19,101 +19,89 @@ export class PeerDispatchService {
   constructor(
     private readonly redis: RedisService,
     private readonly db: DatabaseService,
-    private readonly incidentRepository: IncidentRepository,
+    private readonly repo: IncidentRepository,
     private readonly events: EventEmitter2,
   ) {}
 
-  @OnEvent(IncidentEvents.CREATED)
   async dispatchPeers(event: IncidentCreatedEvent): Promise<void> {
     try {
-      const isEligible = isPeerHelpEligible({
-        threat_type: event.threatType,
+      // 1. Eligibility gate. An incident must be a plain ASSIST, not a
+      //    weapon, and the responder must be able to assess it as MINOR
+      //    before peers are offered help.
+      const eligible = isPeerHelpEligible({
         threat_category: event.threatCategory,
+        threat_type: event.threatType,
         severity: event.severity ?? IncidentSeverity.UNKNOWN,
         threat_level:
           event.threatCategory === ThreatCategory.ASSIST
             ? ThreatLevel.CLEAR
             : ThreatLevel.ACTIVE_THREAT,
       });
+      if (!eligible) return;
 
-      if (!isEligible) {
-        this.logger.debug(
-          `Incident ${event.incidentId} is not peer-eligible. Skipping peer dispatch.`,
-        );
-        return;
-      }
-
-      const nearbyDrivers = await this.redis.findNearby(
+      // 2. Spatial search — 3 km, capped at 50 candidates.
+      const nearby = await this.redis.findNearby(
         'driver',
         event.location,
-        3000,
-        { limit: 50 },
+        SEARCH_RADIUS_METERS,
+        { limit: SEARCH_LIMIT },
+      );
+      if (nearby.length === 0) return;
+
+      // 3. Exclude the victim.
+      //
+      // The victim's driver_id IS the incident's driver_id. They are at
+      // `location` because they RAISED the incident, not because they
+      // are a nearby rider who can help. Without this filter:
+      //   - a row (incident_id, peer_driver_id = victim, 'notified') is
+      //     written into incident_peer_response;
+      //   - the victim gets an incident.peer_nearby socket event about
+      //     their own incident;
+      //   - the victim shows up in the incident's `peers` array;
+      //   - recordPeerResponse will let them commit as en_route / on_scene
+      //     to their own incident, after which the single-commitment gate
+      //     in findActiveCommitmentElsewhere will block them from helping
+      //     anywhere else.
+      //
+      // When driverId is null (CENTER_MANUAL walk-in), nothing is
+      // filtered and every nearby on-duty driver is a legitimate peer.
+      const candidates = nearby.filter((d) => d.user_id !== event.driverId);
+      if (candidates.length === 0) return;
+
+      // 4. On-duty filter.
+      const onDutyIds = await this.repo.filterOnDutyDrivers(
+        candidates.map((d) => d.user_id),
+      );
+      if (onDutyIds.length === 0) return;
+
+      const onDutyNearby = candidates.filter((d) =>
+        onDutyIds.includes(d.user_id),
       );
 
-      if (nearbyDrivers.length === 0) {
-        this.logger.debug(
-          `No nearby drivers found for incident ${event.incidentId}`,
-        );
-        return;
-      }
-
-      const activeIds = await this.incidentRepository.filterOnDutyDrivers(
-        nearbyDrivers.map((d) => d.user_id),
+      // 5. Persist peer response rows (one per on-duty peer, no wave_id —
+      //    peer dispatch is not part of the responder wave engine).
+      const peerIds = onDutyNearby.map((d) => d.user_id);
+      const distances = onDutyNearby.map((d) => d.distance_meters);
+      await this.db.query(
+        `INSERT INTO incident_peer_response
+           (incident_id, peer_driver_id, distance_meters, status)
+         SELECT $1::uuid, unnest($2::uuid[]), unnest($3::numeric[]), 'notified'
+         ON CONFLICT (incident_id, peer_driver_id) DO NOTHING`,
+        [event.incidentId, peerIds, distances],
       );
 
-      const verifiedDrivers = nearbyDrivers.filter((d) =>
-        activeIds.includes(d.user_id),
-      );
-
-      if (verifiedDrivers.length === 0) {
-        this.logger.debug(
-          `All nearby drivers for incident ${event.incidentId} are off-duty or inactive.`,
-        );
-        return;
-      }
-
-      await this.savePeerResponses(event.incidentId, verifiedDrivers);
-
-      // 🚨 FIXED: Pass `incident: event` down to the gateway
+      // 6. Notify the socket gateway — it will fan out incident.peer_nearby
+      //    to each peer's user room and join them to the incident room.
       this.events.emit('peer.notified', {
         incidentId: event.incidentId,
-        nearbyDrivers: verifiedDrivers,
+        nearbyDrivers: onDutyNearby,
         incident: event,
       });
-
-      this.logger.log(
-        `Peer dispatch: notified ${verifiedDrivers.length} verified drivers for incident ${event.incidentId}`,
-      );
     } catch (error) {
       this.logger.error(
-        `Failed peer dispatch for incident ${event.incidentId}`,
+        `Peer dispatch failed for incident ${event.incidentId}`,
         error instanceof Error ? error.stack : String(error),
       );
     }
-  }
-
-  private async savePeerResponses(
-    incidentId: string,
-    nearbyDrivers: NearbyUser[],
-  ): Promise<void> {
-    if (nearbyDrivers.length === 0) return;
-
-    const driverIds = nearbyDrivers.map((d) => d.user_id);
-    const distances = nearbyDrivers.map((d) => d.distance_meters);
-
-    await this.db.query(
-      `INSERT INTO incident_peer_response (
-         incident_id,
-         peer_driver_id,
-         status,
-         distance_meters
-       )
-       SELECT $1::uuid,
-              unnest($2::uuid[]),
-              'notified'::peer_response_status,
-              unnest($3::numeric[])
-       ON CONFLICT (incident_id, peer_driver_id) DO NOTHING`,
-      [incidentId, driverIds, distances],
-    );
   }
 }

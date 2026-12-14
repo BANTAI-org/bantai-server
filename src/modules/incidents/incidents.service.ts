@@ -148,7 +148,6 @@ export class IncidentService {
       throw new InternalServerErrorException('Incident could not be created');
     }
 
-    // Fetch rich enriched data for WebSocket broadcast
     const enriched =
       await this.incidentRepository.findIncidentByIdRich(incidentId);
     if (!enriched) {
@@ -335,6 +334,17 @@ export class IncidentService {
     const incident = await this.incidentRepository.findIncidentById(incidentId);
     if (!incident) throw new NotFoundException('Incident not found');
 
+    // The victim cannot act as a peer on their own incident. Defense in
+    // depth: PeerDispatchService excludes the victim from `nearby` before
+    // persisting, but if a self-row ever re-enters incident_peer_response
+    // (manual insert, future code path), this gate fails loudly instead
+    // of silently letting the victim commit to their own incident.
+    if (incident.driver_id === peerDriverId) {
+      throw new ForbiddenException(
+        'You cannot respond as a peer to your own incident',
+      );
+    }
+
     if (
       incident.status === IncidentStatus.RESOLVED ||
       incident.status === IncidentStatus.CANCELLED
@@ -348,21 +358,6 @@ export class IncidentService {
       );
     }
 
-    // Single-commitment gate: a peer can only be physically responding
-    // (en_route / on_scene) to ONE incident at a time. This pairs with the
-    // join gate in CommsRepository.canUserJoinChannel — a peer who is
-    // en_route to A cannot become en_route to B, and therefore cannot reach
-    // B's channel either. DB state and channel state stay consistent by
-    // construction.
-    //
-    // Excludes the current incident on purpose: updating the peer's own
-    // status on the incident they are already committed to (e.g.
-    // en_route → on_scene on A) is allowed. Only cross-incident commitment
-    // is blocked.
-    //
-    // 'notified', 'acknowledged' and 'stood_down' transitions are never
-    // gated here — only en_route / on_scene transitions consume the
-    // single-commitment slot.
     if (isPhysicalPeerResponse(status)) {
       const busyIncidentId =
         await this.incidentRepository.findActiveCommitmentElsewhere(
@@ -393,7 +388,7 @@ export class IncidentService {
       const event: IncidentPeerRespondedEvent = {
         ...this.base(emitPayload),
         peerDriverId,
-        peerStatus: status, // Renamed from `status` to `peerStatus`
+        peerStatus: status,
       };
       this.events.emit(IncidentEvents.PEER_RESPONDED, event);
     });
@@ -1136,7 +1131,6 @@ export class IncidentService {
     }
   }
 
-  // 🚨 FIXED: Maps the full rich entity to the payload
   private base(incident: IncidentEntity) {
     return {
       incidentId: incident.id,
@@ -1233,7 +1227,6 @@ export class IncidentService {
     });
   }
 
-  // 🚨 FIXED: Uses the Rich fetch so all socket events carry the populated entity
   private afterIncidentChange(
     incidentId: string,
     publish: (incident: IncidentEntity) => void,

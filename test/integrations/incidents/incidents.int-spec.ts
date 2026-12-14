@@ -162,6 +162,7 @@ describe('Incidents Module (integration)', () => {
         await redis.remove(RESPONDER_1_ID, 'responder');
         await redis.remove(RESPONDER_2_ID, 'responder');
         await redis.remove(PEER_DRIVER_ID, 'driver');
+        await redis.remove(DRIVER_ID, 'driver');
       }
     } catch {
       /* ignore */
@@ -203,6 +204,11 @@ describe('Incidents Module (integration)', () => {
     await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
     await redis.update(RESPONDER_2_ID, 'responder', INCIDENT_LOCATION);
     await redis.update(PEER_DRIVER_ID, 'driver', INCIDENT_LOCATION);
+    // The victim (DRIVER_ID) is physically at INCIDENT_LOCATION — that's
+    // where they raised the incident from. Including them in the Redis geo
+    // index mirrors production and lets the peer-dispatch victim-exclusion
+    // regression tests actually exercise the filter.
+    await redis.update(DRIVER_ID, 'driver', INCIDENT_LOCATION);
   }
 
   async function truncateIncidentTables(): Promise<void> {
@@ -1493,6 +1499,77 @@ describe('Incidents Module (integration)', () => {
           PeerResponseStatus.ACKNOWLEDGED,
         ),
       ).rejects.toThrow(/already closed/);
+    });
+  });
+
+  // =======================================================================
+  // Section 12b — peer dispatch: victim exclusion (regression)
+  // =======================================================================
+
+  describe('peer dispatch victim exclusion (regression)', () => {
+    test('victim is excluded from incident_peer_response even at the incident location', async () => {
+      // DRIVER_ID (victim) and PEER_DRIVER_ID are both at
+      // INCIDENT_LOCATION in Redis (see resetResponderGps). Without the
+      // victim-exclusion filter in PeerDispatchService, findNearby would
+      // return both, filterOnDutyDrivers would pass both, and both would
+      // end up in incident_peer_response — the victim would then get
+      // incident.peer_nearby socket events about their own incident and
+      // could peer-respond to it (hitting the single-commitment gate on
+      // every subsequent legitimate peer call).
+      const id = await createAndWaitForWave1();
+
+      // Wait for peer dispatch to complete so PEER_DRIVER_ID's row exists.
+      await waitFor(
+        async () => {
+          const r = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c
+               FROM incident_peer_response
+              WHERE incident_id = $1 AND peer_driver_id = $2`,
+            [id, PEER_DRIVER_ID],
+          );
+          return Number(r.rows[0]?.c ?? 0) > 0;
+        },
+        { label: 'PEER_DRIVER_ID notified about the incident' },
+      );
+
+      // The peer was notified (proves peer dispatch actually ran).
+      const peerRow = await db.query<{ status: string }>(
+        `SELECT status FROM incident_peer_response
+          WHERE incident_id = $1 AND peer_driver_id = $2`,
+        [id, PEER_DRIVER_ID],
+      );
+      expect(peerRow.rows[0]?.status).toBe('notified');
+
+      // The victim was NOT — even though they're at the incident location.
+      const victimRow = await db.query<{ status: string }>(
+        `SELECT status FROM incident_peer_response
+          WHERE incident_id = $1 AND peer_driver_id = $2`,
+        [id, DRIVER_ID],
+      );
+      expect(victimRow.rows).toHaveLength(0);
+    });
+
+    test('victim cannot record a peer response to their own incident', async () => {
+      // Belt-and-braces: even if a legacy/alternate-path insert
+      // re-introduces a self-row (incident_id, peer_driver_id = victim),
+      // the service-level gate in IncidentService.recordPeerResponse must
+      // refuse it outright.
+      const id = await createAndWaitForWave1();
+
+      await db.query(
+        `INSERT INTO incident_peer_response
+           (incident_id, peer_driver_id, status)
+         VALUES ($1, $2, 'notified')`,
+        [id, DRIVER_ID],
+      );
+
+      await expect(
+        incidentService.recordPeerResponse(
+          id,
+          DRIVER_ID,
+          PeerResponseStatus.ACKNOWLEDGED,
+        ),
+      ).rejects.toThrow(/own incident/);
     });
   });
 

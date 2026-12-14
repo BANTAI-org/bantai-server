@@ -9,7 +9,7 @@
  * - IncidentReportController: actor building and service delegation
  * - IncidentService: recordPeerResponse (commitment gate)
  */
-
+import { ForbiddenException } from '@nestjs/common';
 import {
   describe,
   test,
@@ -1350,5 +1350,24 @@ describe('IncidentService', () => {
 
     expect(incidentRepo.findActiveCommitmentElsewhere).not.toHaveBeenCalled();
     expect(incidentRepo.recordPeerResponse).toHaveBeenCalled();
+  });
+
+  test('rejects the victim trying to peer-respond to their own incident', async () => {
+    incidentRepo.findIncidentById.mockResolvedValue({
+      ...mockOpenIncident,
+      driver_id: TEST_PEER_ID,
+    });
+    (isPeerHelpEligible as jest.Mock).mockReturnValue(true);
+
+    await expect(
+      service.recordPeerResponse(
+        TEST_INCIDENT_ID,
+        TEST_PEER_ID,
+        PeerResponseStatus.ACKNOWLEDGED,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    expect(incidentRepo.recordPeerResponse).not.toHaveBeenCalled();
+    expect(events.emit).not.toHaveBeenCalled();
   });
 });
