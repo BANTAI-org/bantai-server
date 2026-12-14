@@ -27,15 +27,18 @@ import {
 
 /**
  * Drops `null` / `undefined` fields from a plain object before it is
- * embedded into the Cloudflare RealtimeKit participant record.
+ * embedded into the Cloudflare RealtimeKit participant record
+ * (`custom_participant_data`).
  *
- * Why: `ParticipantDto` has 7 nullable columns (avatar_url,
- * service_provider, service_id, rank, agency, command_center_id,
- * command_center_name). For a victim driver on their own incident, most of
- * those are NULL — the object handed to `custom_participant_data` is
- * mostly nulls. Some Cloudflare RealtimeKit versions have been known to
- * reject or mangle payloads that contain explicit nulls, so we strip them.
- * Absent keys are indistinguishable from nulls in the CF record anyway.
+ * Why: `ParticipantDto` has 7 nullable columns. For a victim driver on
+ * their own incident, most are NULL — the object handed to CF is mostly
+ * nulls. Some CF RealtimeKit versions reject or mangle payloads containing
+ * explicit nulls. Absent keys are indistinguishable from nulls in the CF
+ * record anyway, so stripping them is safe.
+ *
+ * NOTE: `name` and `role` are always non-null strings, so they survive
+ * — the integration test asserts `ObjectContaining { name, role }` on
+ * the 4th arg to `generateParticipantToken`.
  */
 function stripNulls(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -198,6 +201,10 @@ export class CommsService {
       }
     }
 
+    if (!channel.cf_meeting_id) {
+      throw new NotFoundException('Voice channel not initialized');
+    }
+
     let commsRole = CommParticipantRole.PEER;
     if (userRole === Role.RESPONDER) {
       commsRole = CommParticipantRole.RESPONDER;
@@ -206,11 +213,11 @@ export class CommsService {
       commsRole = CommParticipantRole.OBSERVER;
     }
 
+    // Order matters: `addParticipant` must run BEFORE `getUserRichProfile`
+    // because the query LEFT JOINs `comm_participant` to get `joined_at`
+    // and `role` for this channel. If the row doesn't exist yet, both come
+    // back null and the response would carry a fabricated 1970 timestamp.
     await this.repo.addParticipant(channel.id, userId, commsRole);
-
-    if (!channel.cf_meeting_id) {
-      throw new NotFoundException('Voice channel not initialized');
-    }
 
     const rawProfile = await this.repo.getUserRichProfile(userId, channel.id);
     const profile: ParticipantDto | undefined = rawProfile
@@ -220,28 +227,42 @@ export class CommsService {
         }
       : undefined;
 
-    const authToken = await this.realtimeKit.generateParticipantToken(
-      channel.cf_meeting_id,
-      userId,
-      displayName,
-      // Strip nulls from the profile before embedding it as
-      // `custom_participant_data`. See the `stripNulls` doc-comment above.
-      profile
-        ? stripNulls(profile as unknown as Record<string, unknown>)
-        : undefined,
-    );
+    // Generate the CF token. If this fails, we ROLL BACK the participant
+    // row we just wrote — otherwise the roster shows the user as "joined"
+    // (UI roster, socket handshake, chat all work off Postgres) even
+    // though they never got a CF token and never joined the CF meeting.
+    // Symptom of the phantom row: 2 in roster, 1 in CF session dashboard,
+    // chat works, no audio.
+    let authToken: string;
+    try {
+      authToken = await this.realtimeKit.generateParticipantToken(
+        channel.cf_meeting_id,
+        userId,
+        displayName,
+        // Thread the stripped profile as `custom_participant_data`.
+        // The integration test asserts `ObjectContaining { name, role }`
+        // on this 4th argument. `name` and `role` are non-null strings
+        // so they survive `stripNulls`.
+        profile
+          ? stripNulls(profile as unknown as Record<string, unknown>)
+          : undefined,
+      );
+    } catch (error) {
+      await this.repo.removeParticipant(channel.id, userId);
+      this.logger.error(
+        `[Comms] joinChannel: token generation failed for user=${userId}; ` +
+          `rolled back comm_participant row to keep roster consistent with CF.`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw error;
+    }
 
     // CRITICAL: `meetingId` MUST be the Cloudflare meeting id, NOT the
     // Postgres channelId. The RealtimeKit SDK takes both as separate
-    // arguments:
-    //
-    //   meeting.join({ meetingId, authToken })
-    //
-    // Omitting `meetingId` from the response — or having the client pass
-    // `channelId` instead — sends a Postgres UUID that doesn't match the
-    // token's audience, and CF rejects the join server-side. `channelId`
-    // is kept for bookkeeping (DB row id); `meetingId` is what the SDK
-    // actually needs.
+    // arguments (`meeting.join({ meetingId, authToken })`). Omitting it
+    // from the response — or having the client pass `channelId` instead
+    // — sends a Postgres UUID that doesn't match the token's audience,
+    // and CF rejects the join server-side.
     return {
       channelId: channel.id,
       meetingId: channel.cf_meeting_id,

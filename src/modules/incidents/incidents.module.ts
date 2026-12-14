@@ -13,7 +13,7 @@ import { IncidentReportRepository } from './incidents-report.repository';
 import { PeerDispatchService } from './peer-dispatch.service';
 import { TrackingService } from './incident-tracking.service';
 import { WaveDispatchService } from '../wave-dispatch/wave-dispatch.service';
-import { SlaSweeperService } from './sla-sweeper.service'; // 👈 MUST IMPORT
+import { SlaSweeperService } from './sla-sweeper.service';
 
 @Module({
   imports: [
