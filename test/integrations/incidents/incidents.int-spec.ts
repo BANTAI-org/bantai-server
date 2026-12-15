@@ -2085,7 +2085,7 @@ describe('Incidents Module (integration)', () => {
     });
   });
 
-    // =======================================================================
+  // =======================================================================
   // Section 12c — peer eligibility widening (regression)
   //
   // Asserts the widened rule: `UNKNOWN` severity joins `MINOR`, and
