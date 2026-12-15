@@ -48,8 +48,8 @@ const VERIFIER_ROLES = `('responder', 'admin', 'super')`;
 export const peerEligibleSql = (alias: string): string => `(
     ${alias}.threat_category = 'ASSIST'
     AND ${alias}.threat_type NOT IN ('GUN', 'BLADE')
-    AND ${alias}.severity = 'MINOR'
-    AND ${alias}.threat_level = 'CLEAR'
+    AND ${alias}.severity IN ('MINOR', 'UNKNOWN')
+    AND ${alias}.threat_level IN ('CLEAR', 'ACTIVE_THREAT')
   )`;
 
 /**

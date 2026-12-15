@@ -2084,4 +2084,124 @@ describe('Incidents Module (integration)', () => {
       }
     });
   });
+
+    // =======================================================================
+  // Section 12c — peer eligibility widening (regression)
+  //
+  // Asserts the widened rule: `UNKNOWN` severity joins `MINOR`, and
+  // `ACTIVE_THREAT` joins `CLEAR` — both still require ASSIST + not GUN/BLADE.
+  // These would have failed under the previous "MINOR + CLEAR only" rule.
+  // =======================================================================
+
+  describe('peer eligibility widening (regression)', () => {
+    test('peer dispatch runs on ASSIST incident with UNKNOWN severity', async () => {
+      // Previously UNKNOWN severity was excluded (only MINOR was eligible).
+      // The create path defaults severity to UNKNOWN when not passed — but
+      // baseIncidentDto forces MINOR, so this exercises the new rule
+      // explicitly rather than relying on the DB default.
+      const id = await incidentService.createIncident(
+        { ...baseIncidentDto, severity: IncidentSeverity.UNKNOWN },
+        DRIVER_ID,
+      );
+
+      await waitFor(
+        async () => {
+          const r = await db.query<{ c: string }>(
+            `SELECT COUNT(*)::text AS c
+               FROM incident_peer_response
+              WHERE incident_id = $1 AND peer_driver_id = $2`,
+            [id, PEER_DRIVER_ID],
+          );
+          return Number(r.rows[0]?.c ?? 0) > 0;
+        },
+        { label: 'peer notified for UNKNOWN-severity incident' },
+      );
+    });
+
+    test('recordPeerResponse allows en_route on ASSIST + UNKNOWN severity', async () => {
+      // Under the old rule this threw ForbiddenException("too dangerous").
+      // With UNKNOWN severity now eligible, peers can accept the offer.
+      const id = await insertRawIncident({
+        threat_category: 'ASSIST',
+        threat_level: 'CLEAR',
+        severity: 'UNKNOWN',
+        targetStatus: 'DISPATCHING',
+      });
+      await db.query(
+        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status)
+         VALUES ($1, $2, 'notified')`,
+        [id, PEER_DRIVER_ID],
+      );
+
+      await expect(
+        incidentService.recordPeerResponse(
+          id,
+          PEER_DRIVER_ID,
+          PeerResponseStatus.EN_ROUTE,
+        ),
+      ).resolves.toBeUndefined();
+    });
+
+    test('en_route peer is NOT stood down when threat_level moves CLEAR → ACTIVE_THREAT', async () => {
+      // The STAND_DOWN_INELIGIBLE_PEERS CTE inside updateThreatLevel only
+      // stands down peers when `NOT peerEligibleSql(c)` is true. Under the
+      // old rule ACTIVE_THREAT was ineligible, so a CLEAR → ACTIVE_THREAT
+      // flip on an ASSIST incident stood down every committed peer. Under
+      // the new rule ACTIVE_THREAT is eligible — the CTE does nothing.
+      const id = await insertRawIncident({
+        threat_category: 'ASSIST',
+        threat_level: 'CLEAR',
+        severity: 'MINOR',
+        targetStatus: 'CLAIMED',
+      });
+      await db.query(
+        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status, responded_at)
+         VALUES ($1, $2, 'en_route', now())`,
+        [id, PEER_DRIVER_ID],
+      );
+
+      await incidentService.updateThreatLevel(
+        id,
+        ThreatLevel.ACTIVE_THREAT,
+        RESPONDER_1_ID,
+      );
+
+      const after = await db.query<{ status: string }>(
+        `SELECT status FROM incident_peer_response
+          WHERE incident_id = $1 AND peer_driver_id = $2`,
+        [id, PEER_DRIVER_ID],
+      );
+      expect(after.rows[0]?.status).toBe('en_route');
+    });
+
+    test('en_route peer IS still stood down when threat_level moves CLEAR → DE_ESCALATED', async () => {
+      // Sanity check that the exclusion still works: DE_ESCALATED is NOT in
+      // the new eligible set (only CLEAR and ACTIVE_THREAT are), so the
+      // stand-down CTE still fires.
+      const id = await insertRawIncident({
+        threat_category: 'ASSIST',
+        threat_level: 'CLEAR',
+        severity: 'MINOR',
+        targetStatus: 'CLAIMED',
+      });
+      await db.query(
+        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status, responded_at)
+         VALUES ($1, $2, 'en_route', now())`,
+        [id, PEER_DRIVER_ID],
+      );
+
+      await incidentService.updateThreatLevel(
+        id,
+        ThreatLevel.DE_ESCALATED,
+        RESPONDER_1_ID,
+      );
+
+      const after = await db.query<{ status: string }>(
+        `SELECT status FROM incident_peer_response
+          WHERE incident_id = $1 AND peer_driver_id = $2`,
+        [id, PEER_DRIVER_ID],
+      );
+      expect(after.rows[0]?.status).toBe('stood_down');
+    });
+  });
 });

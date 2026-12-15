@@ -6,10 +6,15 @@
  * `isPeerHelpEligible()` from `peer-help-policy.util.ts` over all
  * combinations of threat_type, threat_category, severity, and threat_level.
  *
- * Reference: peer-help-policy.util.ts line 9-11:
+ * Reference: peer-help-policy.util.ts:
  *   "MUST stay in step with peerEligibleSql() in the incident repository,
  *    which stands down peers in the same statement as the change that made
  *    the incident ineligible. A test compares the two over every combination."
+ *
+ * NOTE: `sqlPeerEligible()` below is a hand-mirror of `peerEligibleSql()` in
+ * incidents.repository.ts. If you change the SQL there, update this mirror
+ * (and any expectations in this test) in lockstep — otherwise parity will
+ * silently diverge while this test still passes.
  */
 
 import { describe, test, expect } from '@jest/globals';
@@ -19,13 +24,17 @@ import { ThreatLevel } from '../enums/threat-level.enum';
 import { ThreatType } from '../enums/threat-type.enum';
 import { isPeerHelpEligible } from '../utils/peer-help-policy.util';
 
-// --- SQL peerEligibleSql (from incidents.repository.ts) ---
-// const peerEligibleSql = (alias: string): string => `(
-//     ${alias}.threat_category = 'ASSIST'
-//     AND ${alias}.threat_type NOT IN ('GUN', 'BLADE')
-//     AND ${alias}.severity = 'MINOR'
-//     AND ${alias}.threat_level = 'CLEAR'
-//   )`;
+// --- SQL peerEligibleSql (mirror of incidents.repository.ts) ---
+// Current shape in the repository:
+//
+//   export const peerEligibleSql = (alias: string): string => `(
+//       ${alias}.threat_category = 'ASSIST'
+//       AND ${alias}.threat_type NOT IN ('GUN', 'BLADE')
+//       AND ${alias}.severity IN ('MINOR', 'UNKNOWN')
+//       AND ${alias}.threat_level IN ('CLEAR', 'ACTIVE_THREAT')
+//     )`;
+//
+// Keep `sqlPeerEligible()` below in sync with this string.
 
 // Use actual enum values
 const threatTypes = Object.values(ThreatType);
@@ -43,8 +52,10 @@ function sqlPeerEligible(
     threatCategory === ThreatCategory.ASSIST &&
     threatType !== ThreatType.GUN &&
     threatType !== ThreatType.BLADE &&
-    severity === IncidentSeverity.MINOR &&
-    threatLevel === ThreatLevel.CLEAR
+    (severity === IncidentSeverity.MINOR ||
+      severity === IncidentSeverity.UNKNOWN) &&
+    (threatLevel === ThreatLevel.CLEAR ||
+      threatLevel === ThreatLevel.ACTIVE_THREAT)
   );
 }
 
