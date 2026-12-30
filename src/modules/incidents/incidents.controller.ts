@@ -469,6 +469,7 @@ export class IncidentController {
   @ApiResponse({ status: 204, description: 'Threat level updated' })
   @ApiResponse({ status: 400, description: 'Invalid threat level' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Incident not found' })
   @HttpCode(HttpStatus.NO_CONTENT)
   @Roles(Role.RESPONDER, Role.ADMIN, Role.SUPER)
@@ -477,9 +478,7 @@ export class IncidentController {
     @Param() params: IncidentIdParamDto,
     @Body() dto: UpdateThreatLevelDto,
     @CurrentUser('sub') userId: string,
-    @CurrentUser('role') role: Role,
   ): Promise<void> {
-    await this.requireStaffOrClaimant(params.incidentId, userId, role);
     await this.incidentService.updateThreatLevel(
       params.incidentId,
       dto.threat_level,
@@ -517,16 +516,16 @@ export class IncidentController {
   @ApiResponse({ status: 201, description: 'Incident escalated' })
   @ApiResponse({ status: 400, description: 'Invalid escalation data' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Incident not found' })
+  @ApiResponse({ status: 409, description: 'Incident cannot be escalated' })
   @Roles(Role.RESPONDER, Role.ADMIN, Role.SUPER)
   @ApiRoles(Role.RESPONDER, Role.ADMIN, Role.SUPER)
   async escalate(
     @Param() params: IncidentIdParamDto,
     @Body() dto: EscalateIncidentDto,
     @CurrentUser('sub') userId: string,
-    @CurrentUser('role') role: Role,
   ): Promise<{ id: string }> {
-    await this.requireStaffOrClaimant(params.incidentId, userId, role);
     const id = await this.incidentService.escalateIncident(
       params.incidentId,
       dto.command_center_id,
@@ -589,19 +588,5 @@ export class IncidentController {
       }
     }
     await this.incidentService.cancelIncident(params.incidentId, userId);
-  }
-
-  private async requireStaffOrClaimant(
-    incidentId: string,
-    userId: string,
-    role: Role,
-  ): Promise<void> {
-    if (role === Role.ADMIN || role === Role.SUPER) return;
-    const incident = await this.incidentService.getIncident(incidentId);
-    if (incident.claimed_by_id !== userId) {
-      throw new ForbiddenException(
-        'Only the responder who claimed this incident, an admin or a super can do this',
-      );
-    }
   }
 }

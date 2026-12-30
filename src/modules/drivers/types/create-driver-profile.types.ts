@@ -34,10 +34,12 @@ type DriverProfileInsertKeys =
  * `independent` and a value for every other provider.
  * data_sharing_consented_at is stamped by the service from the
  * consent checkbox, never accepted from the client.
+ * rich_data_audiences is optional: when omitted, the INSERT applies
+ * ['responder']. An empty array means "share with nobody".
  */
 export type CreateDriverProfileData = Omit<
   Pick<DriverProfileEntity, DriverProfileInsertKeys>,
   RequiredAtRegistration
 > & {
   [K in RequiredAtRegistration]: NonNullable<DriverProfileEntity[K]>;
-};
+} & Partial<Pick<DriverProfileEntity, 'rich_data_audiences'>>;

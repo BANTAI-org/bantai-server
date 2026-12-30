@@ -16,27 +16,33 @@ import { IncidentStatus } from './enums/incident-status.enum';
 import type { IncidentTrackingDto } from './interfaces/incident-track.interface';
 import { IncidentEvents } from './events/incident-events';
 import type {
-  IncidentStatusChangedEvent,
   IncidentTrackingUpdatedEvent,
+  IncidentStatusChangedEvent,
 } from './events/incident-events';
 
 /**
  * Mixed city traffic (≈30 km/h). Upgrade path: derive from the
- * responder's rolling average (v2) or OSRM (v3). See implementation
- * notes; not needed for the MVP.
+ * responder's rolling average (v2) or OSRM (v3).
  */
 const AVG_SPEED_MPS = 8.33;
 
 /** A fix older than this is not used for a "live" ETA. */
 const STALE_FIX_MS = 90_000;
 
+const GPS_CHANNEL_PREFIX = 'gps:updates:';
+const GPS_CHANNEL_PATTERN = `${GPS_CHANNEL_PREFIX}*`;
+
 /**
- * The Redis hash `tracking:claimant` maps responderId → incidentId.
- * Populated on CLAIMED / EN_ROUTE, cleared on any other status. It
- * exists so `handleGpsUpdate` can answer "is this ping worth a
- * computeTracking call?" with one HGET instead of a Postgres query.
+ * Redis hash maintained by `onStatusChanged` (responderId -> incidentId).
+ * Kept for backward compat; the new GPS handler no longer gates on it —
+ * the assignment table is the source of truth under multi-claim (023).
  */
-const CLAIMANT_HASH = 'tracking:claimant';
+const TRACKING_CLAIMANT_KEY = 'tracking:claimant';
+
+interface Point {
+  lat: number;
+  lng: number;
+}
 
 @Injectable()
 export class TrackingService implements OnModuleInit, OnModuleDestroy {
@@ -51,41 +57,50 @@ export class TrackingService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   // =====================================================================
-  // PUBLIC: snapshot
+  // PUBLIC: snapshot (lead responder)
   // =====================================================================
 
   /**
-   * Reads the incident, the claimant's live GPS, and returns a
-   * ready-to-render tracking snapshot. Used by the polling endpoint
-   * and by the real-time GPS ping handler.
+   * Tracking snapshot for the incident's lead responder.
    *
-   * Returns null only when the incident row itself is missing.
-   * Every other "missing" case (no claimant, no live GPS) is a
-   * non-null DTO with null fields, so the client keeps the last
-   * known values instead of blanking the UI.
+   * Returns null only when the incident row is missing. Other missing
+   * data gives a DTO with null fields.
+   *
+   * Handles `assignment_status` from the LEFT JOIN on the lead's
+   * assignment row:
+   *   - `undefined` (column not queried, e.g. legacy mocks) → fall back to
+   *     incident status
+   *   - `null`      (LEFT JOIN found no assignment row) → don't track
+   *   - `'ARRIVED'` → 0 / 0 (on scene)
+   *   - `'CLAIMED'` or `'EN_ROUTE'` → travelling, fetch GPS
+   *   - anything else (`'STOOD_DOWN'`, `'OFFERED'`) → don't track
    */
   async computeTracking(
     incidentId: string,
   ): Promise<IncidentTrackingDto | null> {
-    const [row] = await queryRows<{
-      id: string;
-      lng: number;
-      lat: number;
-      claimed_by_id: string | null;
-      status: IncidentStatus;
-      f_name: string | null;
-      l_name: string | null;
-    }>(
+    const [row] = await queryRows<
+      Point & {
+        id: string;
+        claimed_by_id: string | null;
+        status: IncidentStatus;
+        assignment_status: string | null | undefined;
+        f_name: string | null;
+        l_name: string | null;
+      }
+    >(
       this.db,
       `SELECT i.id,
               ST_X(i.location::geometry) AS lng,
               ST_Y(i.location::geometry) AS lat,
               i.claimed_by_id,
               i.status,
+              a.status::text AS assignment_status,
               u.f_name,
               u.l_name
          FROM incident i
          LEFT JOIN user_account u ON u.id = i.claimed_by_id
+         LEFT JOIN incident_responder_assignment a
+           ON a.incident_id = i.id AND a.responder_id = i.claimed_by_id
         WHERE i.id = $1::uuid`,
       [incidentId],
     );
@@ -95,8 +110,7 @@ export class TrackingService implements OnModuleInit, OnModuleDestroy {
       incident_id: row.id,
       status: row.status,
       responder_id: row.claimed_by_id,
-      responder_name:
-        row.f_name && row.l_name ? `${row.f_name} ${row.l_name}` : null,
+      responder_name: this.fullName(row.f_name, row.l_name),
       distance_meters: null,
       eta_seconds: null,
       last_seen_at: null,
@@ -106,45 +120,109 @@ export class TrackingService implements OnModuleInit, OnModuleDestroy {
 
     if (!row.claimed_by_id) return base;
 
-    // Already there / done: ETA is 0, stop showing movement.
-    if (
-      row.status === IncidentStatus.ON_SCENE ||
+    const isClosed =
       row.status === IncidentStatus.RESOLVED ||
-      row.status === IncidentStatus.CANCELLED
-    ) {
+      row.status === IncidentStatus.CANCELLED;
+
+    // `undefined` = column not queried (older test mocks); `null` = LEFT
+    // JOIN found no matching assignment row. These mean different things:
+    // `null` is a real answer ("no assignment") → don't track; `undefined`
+    // means the query didn't return the column → fall back to incident
+    // status.
+    const assignmentKnown = row.assignment_status !== undefined;
+
+    const leadHasArrived = assignmentKnown
+      ? row.assignment_status === 'ARRIVED'
+      : row.status === IncidentStatus.ON_SCENE;
+
+    if (isClosed || leadHasArrived) {
       return { ...base, distance_meters: 0, eta_seconds: 0 };
     }
+
+    // Only CLAIMED or EN_ROUTE means the lead is still travelling. Under
+    // multi-claim (023) the incident can be ON_SCENE (a teammate arrived)
+    // while the lead is EN_ROUTE — the assignment status, not the
+    // incident status, decides. If the assignment column wasn't queried
+    // (legacy mock), fall back to "assume travelling".
+    const leadIsTravelling = assignmentKnown
+      ? row.assignment_status === 'CLAIMED' ||
+        row.assignment_status === 'EN_ROUTE'
+      : true;
+
+    if (!leadIsTravelling) return base;
 
     const fix = await this.redis.getFresh(row.claimed_by_id, STALE_FIX_MS);
     if (!fix) return base;
 
-    const distance = haversineDistance(
-      { latitude: row.lat, longitude: row.lng },
-      { latitude: fix.latitude, longitude: fix.longitude },
-    );
+    const distance = this.distanceMeters(row, fix);
 
     return {
       ...base,
-      distance_meters: Math.round(distance),
-      eta_seconds: Math.max(0, Math.round(distance / AVG_SPEED_MPS)),
+      distance_meters: distance,
+      eta_seconds: this.etaSeconds(distance),
       last_seen_at: new Date(fix.updated_at).toISOString(),
       is_live: true,
     };
   }
 
   // =====================================================================
-  // PUBLIC: claimant map (called by the STATUS_CHANGED listener)
+  // PUBLIC: arrival geofence
   // =====================================================================
 
-  private async registerClaimant(
-    responderId: string,
+  async computeDistanceForResponder(
     incidentId: string,
-  ): Promise<void> {
-    await this.redisRaw.hset(CLAIMANT_HASH, responderId, incidentId);
+    responderId: string,
+  ): Promise<{ distance_meters: number | null } | null> {
+    const [row] = await queryRows<Point>(
+      this.db,
+      `SELECT ST_X(location::geometry) AS lng,
+              ST_Y(location::geometry) AS lat
+         FROM incident
+        WHERE id = $1::uuid`,
+      [incidentId],
+    );
+    if (!row) return null;
+
+    const fix = await this.redis.getFresh(responderId, STALE_FIX_MS);
+    if (!fix) return { distance_meters: null };
+
+    return { distance_meters: this.distanceMeters(row, fix) };
   }
 
-  private async unregisterClaimant(responderId: string): Promise<void> {
-    await this.redisRaw.hdel(CLAIMANT_HASH, responderId);
+  // =====================================================================
+  // STATUS_CHANGED: maintain tracking:claimant map (backward compat)
+  // =====================================================================
+
+  /**
+   * Maintains the `tracking:claimant` hash (responderId -> incidentId).
+   * Kept for backward compatibility; the new GPS handler no longer reads
+   * this hash — it queries the assignment table directly. Safe to keep
+   * (writes are cheap and might be consumed by other services).
+   */
+  @OnEvent(IncidentEvents.STATUS_CHANGED)
+  async onStatusChanged(event: IncidentStatusChangedEvent): Promise<void> {
+    const responderId = event.claimedById;
+    if (!responderId) return;
+
+    try {
+      if (
+        event.status === IncidentStatus.CLAIMED ||
+        event.status === IncidentStatus.EN_ROUTE
+      ) {
+        await this.redisRaw.hset(
+          TRACKING_CLAIMANT_KEY,
+          responderId,
+          event.incidentId,
+        );
+      } else {
+        await this.redisRaw.hdel(TRACKING_CLAIMANT_KEY, responderId);
+      }
+    } catch (error) {
+      this.logger.error(
+        `Failed to update tracking map for incident ${event.incidentId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 
   // =====================================================================
@@ -152,109 +230,118 @@ export class TrackingService implements OnModuleInit, OnModuleDestroy {
   // =====================================================================
 
   async onModuleInit(): Promise<void> {
-    // psubscribe puts a connection into subscriber mode; it can't run
-    // normal commands afterwards, so we always use a duplicate. This
-    // does NOT touch the shared REDIS_CLIENT used by RedisService.
+    // A subscribed connection can't run normal commands, so use a duplicate.
     this.subscriber = this.redisRaw.duplicate();
 
     this.subscriber.on('error', (err) => {
       this.logger.error('Tracking subscriber error', err?.stack ?? String(err));
     });
 
-    await this.subscriber.psubscribe('gps:updates:*');
     this.subscriber.on('pmessage', (_pattern, channel) => {
       void this.handleGpsUpdate(channel);
     });
 
-    this.logger.log('Tracking subscriber started (pattern: gps:updates:*)');
+    await this.subscriber.psubscribe(GPS_CHANNEL_PATTERN);
+
+    this.logger.log(
+      `Tracking subscriber started (pattern: ${GPS_CHANNEL_PATTERN})`,
+    );
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.subscriber) {
-      try {
-        await this.subscriber.punsubscribe('gps:updates:*');
-      } catch {
-        /* ignore */
-      }
-      await this.subscriber.quit().catch(() => undefined);
+    if (!this.subscriber) return;
+    try {
+      await this.subscriber.punsubscribe(GPS_CHANNEL_PATTERN);
+    } catch {
+      /* ignore */
     }
+    await this.subscriber.quit().catch(() => undefined);
   }
 
   // =====================================================================
-  // EVENT LISTENERS
+  // GPS PING HANDLER (multi-claimant aware)
   // =====================================================================
 
   /**
-   * Mirror the incident's claim state into `tracking:claimant` so that
-   * GPS pings can be filtered with one HGET.
-   *
-   *   CLAIMED / EN_ROUTE  →  register  (start tracking)
-   *   anything else with a non-null claimant  →  unregister
-   *   claimedById === null  →  no-op (see note below)
-   *
-   * The DISPATCHING transition (a stand-down) nulls claimed_by_id in
-   * the DB (per incident_lifecycle_guard), so we can't unregister by
-   * the caller's id — the map entry self-heals on the responder's
-   * next GPS ping (`handleGpsUpdate` sees responder_id !== claimant
-   * and deletes the stale entry).
+   * Emits one tracking update per active incident the responder is
+   * currently travelling to. Under multi-claim (023), any responder with
+   * a CLAIMED or EN_ROUTE assignment gets tracked — lead or not. The
+   * assignment table is the sole source of truth; no Redis gate is
+   * consulted (the older `tracking:claimant` hash isn't read here).
    */
-  @OnEvent(IncidentEvents.STATUS_CHANGED)
-  async onStatusChanged(event: IncidentStatusChangedEvent): Promise<void> {
-    if (!event.claimedById) return;
+  private async handleGpsUpdate(channel: string): Promise<void> {
+    const responderId = channel.slice(GPS_CHANNEL_PREFIX.length);
+    if (!responderId) return;
 
-    const isActiveClaim =
-      event.status === IncidentStatus.CLAIMED ||
-      event.status === IncidentStatus.EN_ROUTE;
+    try {
+      const rows = await queryRows<
+        Point & {
+          incident_id: string;
+          f_name: string | null;
+          l_name: string | null;
+        }
+      >(
+        this.db,
+        `SELECT i.id AS incident_id,
+                ST_X(i.location::geometry) AS lng,
+                ST_Y(i.location::geometry) AS lat,
+                u.f_name,
+                u.l_name
+           FROM incident_responder_assignment a
+           JOIN incident i ON i.id = a.incident_id
+           JOIN user_account u ON u.id = a.responder_id
+          WHERE a.responder_id = $1::uuid
+            AND a.status IN ('CLAIMED', 'EN_ROUTE')
+            AND i.status NOT IN ('RESOLVED', 'CANCELLED')`,
+        [responderId],
+      );
+      if (rows.length === 0) return;
 
-    if (isActiveClaim) {
-      await this.registerClaimant(event.claimedById, event.incidentId);
-    } else {
-      await this.unregisterClaimant(event.claimedById);
+      const fix = await this.redis.getFresh(responderId, STALE_FIX_MS);
+      if (!fix) return;
+
+      for (const row of rows) {
+        const distance = this.distanceMeters(row, fix);
+        const payload: IncidentTrackingUpdatedEvent = {
+          incidentId: row.incident_id,
+          responderId,
+          responderName: this.fullName(row.f_name, row.l_name),
+          distanceMeters: distance,
+          etaSeconds: this.etaSeconds(distance),
+          lastSeenAt: new Date(fix.updated_at).toISOString(),
+          computedAt: new Date().toISOString(),
+        };
+        this.events.emit(IncidentEvents.TRACKING_UPDATED, payload);
+      }
+    } catch (error) {
+      this.logger.error(
+        `GPS tracking failed for responder ${responderId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
     }
   }
 
   // =====================================================================
-  // GPS PING HANDLER
+  // HELPERS
   // =====================================================================
 
-  private async handleGpsUpdate(channel: string): Promise<void> {
-    const responderId = channel.slice('gps:updates:'.length);
+  private distanceMeters(
+    incident: Point,
+    fix: { latitude: number; longitude: number },
+  ): number {
+    return Math.round(
+      haversineDistance(
+        { latitude: incident.lat, longitude: incident.lng },
+        { latitude: fix.latitude, longitude: fix.longitude },
+      ),
+    );
+  }
 
-    // Fast path: most pings are from responders who aren't claimants.
-    const incidentId = await this.redisRaw.hget(CLAIMANT_HASH, responderId);
-    if (!incidentId) return;
+  private etaSeconds(distance: number): number {
+    return Math.max(0, Math.round(distance / AVG_SPEED_MPS));
+  }
 
-    let tracking: IncidentTrackingDto | null;
-    try {
-      tracking = await this.computeTracking(incidentId);
-    } catch (error) {
-      this.logger.error(
-        `computeTracking failed for incident ${incidentId}`,
-        error instanceof Error ? error.stack : String(error),
-      );
-      return;
-    }
-    if (!tracking) return;
-
-    // Stale map entry (they stood down and someone else claimed):
-    // self-heal by deleting this responder's mapping.
-    if (tracking.responder_id !== responderId) {
-      await this.redisRaw.hdel(CLAIMANT_HASH, responderId);
-      return;
-    }
-
-    if (!tracking.is_live) return;
-
-    const payload: IncidentTrackingUpdatedEvent = {
-      incidentId: tracking.incident_id,
-      responderId,
-      responderName: tracking.responder_name,
-      distanceMeters: tracking.distance_meters ?? 0,
-      etaSeconds: tracking.eta_seconds ?? 0,
-      lastSeenAt: tracking.last_seen_at ?? tracking.computed_at,
-      computedAt: tracking.computed_at,
-    };
-
-    this.events.emit(IncidentEvents.TRACKING_UPDATED, payload);
+  private fullName(first: string | null, last: string | null): string | null {
+    return first && last ? `${first} ${last}` : null;
   }
 }

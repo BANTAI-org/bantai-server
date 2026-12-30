@@ -21,7 +21,7 @@ const USER_PATCHABLE_COLUMNS: readonly (keyof UserAccountPatch)[] = [
   'm_name',
   'm_number',
   'phone_verified_at',
-  'avatar_url', // <-- ADDED
+  'avatar_url',
 ];
 
 const PROFILE_PATCHABLE_COLUMNS: readonly (keyof DriverProfilePatch)[] = [
@@ -39,6 +39,7 @@ const PROFILE_PATCHABLE_COLUMNS: readonly (keyof DriverProfilePatch)[] = [
   'vehicle_model',
   'vehicle_color',
   'medical_conditions',
+  'rich_data_audiences', // ← NEW
 ];
 
 const PASSWORD_RESET_LOOKUP: Record<ResetIdentityKind, string> = {
@@ -47,6 +48,9 @@ const PASSWORD_RESET_LOOKUP: Record<ResetIdentityKind, string> = {
   m_number: 'm_number = $1',
 };
 
+// The driver's own profile fetch. `rich_data_audiences` is now selected so
+// GET /drivers returns the current audience list — the UI can render the
+// toggle state without a follow-up call.
 const PROFILE_SELECT_SQL = `
   SELECT
     u.id, u.f_name, u.m_name, u.l_name, u.email, u.m_number, u.avatar_url,
@@ -58,6 +62,7 @@ const PROFILE_SELECT_SQL = `
     to_char(p.license_expires_at, 'YYYY-MM-DD') AS license_expires_at,
     p.years_riding, p.vehicle_model, p.vehicle_color, p.medical_conditions,
     p.data_sharing_consented_at,
+    p.rich_data_audiences::text[] AS rich_data_audiences,
     GREATEST(u.updated_at, p.updated_at) AS updated_at
   FROM user_account u
   JOIN d_profile p ON p.user_id = u.id
@@ -102,6 +107,7 @@ export class DriverRepository {
       vehicle_color,
       medical_conditions,
       data_sharing_consented_at,
+      rich_data_audiences,
     } = profileData;
 
     return this.db.withTransaction(async (client) => {
@@ -134,14 +140,18 @@ export class DriverRepository {
         );
       }
 
+      // An omitted choice gets ['responder']. An empty array is kept as
+      // "share with nobody".
       await client.query(
         `INSERT INTO d_profile (
            user_id, service_provider, service_id, plate_number, blood_type,
            address, date_of_birth, emergency_contacts, license_number,
            license_expires_at, years_riding, fleet_operator_id,
-           vehicle_model, vehicle_color, medical_conditions, data_sharing_consented_at
+           vehicle_model, vehicle_color, medical_conditions, data_sharing_consented_at,
+           rich_data_audiences
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+           COALESCE($17::rich_data_audience[], ARRAY['responder']::rich_data_audience[]))`,
         [
           user_id,
           service_provider,
@@ -159,6 +169,7 @@ export class DriverRepository {
           vehicle_color,
           medical_conditions,
           data_sharing_consented_at,
+          rich_data_audiences ?? null,
         ],
       );
 
@@ -277,11 +288,18 @@ export class DriverRepository {
       if (value === undefined) continue;
 
       const isJson = column === 'emergency_contacts';
+      // rich_data_audiences is a Postgres enum array — pg serializes a JS
+      // array to `{a,b}` literal, and the explicit cast tells Postgres to
+      // parse it as rich_data_audience[]. Sending `[]` becomes `'{}'` →
+      // empty enum array (the "off" toggle).
+      const isAudienceArray = column === 'rich_data_audiences';
       const columnCast = isJson
         ? '::jsonb'
         : column === 'm_number'
           ? '::text'
-          : '';
+          : isAudienceArray
+            ? '::rich_data_audience[]'
+            : '';
       params.push(isJson ? JSON.stringify(value) : value);
       paramIndex[column] = params.length;
       sets.push(`"${column}" = $${params.length}${columnCast}`);

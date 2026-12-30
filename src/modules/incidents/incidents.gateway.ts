@@ -25,6 +25,12 @@ import {
   type ReportStatusChangedEvent,
   Rooms,
 } from './events/incident-events';
+import { IncidentRepository } from './incidents.repository';
+import type { DriverBrief } from './interfaces/driver-brief.interface';
+import {
+  canSeeDriverDetails,
+  toIdentificationBrief,
+} from './utils/driver-brief-masking.util';
 import type { NearbyUser } from '../redis/redis.service';
 import type { WaveIssuedPayload } from '../wave-dispatch/wave-dispatch.service';
 export interface SocketUser {
@@ -40,6 +46,15 @@ interface IncidentAudience {
   claimedById: string | null;
 }
 
+/** The parts of an incident event that decide who sees the driver. */
+interface DriverPayload {
+  incidentId: string;
+  driverId: string | null;
+  driver: DriverBrief;
+  claimants?: { user_id: string }[];
+  peers?: { user_id: string }[];
+}
+
 const MAX_TIMER_MS = 2_147_483_647;
 
 @WebSocketGateway({
@@ -52,9 +67,13 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
   @WebSocketServer()
   private server!: Namespace;
 
+  /** Keeps masked sends for one incident in the order they were emitted. */
+  private readonly pending = new Map<string, Promise<void>>();
+
   constructor(
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
+    private readonly incidents: IncidentRepository,
   ) {}
 
   afterInit(server: Namespace): void {
@@ -79,6 +98,7 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
     if (user.commandCenterId)
       rooms.push(Rooms.commandCenter(user.commandCenterId));
     void socket.join(rooms);
+    void this.rejoinIncidentRooms(socket, user);
 
     if (user.expiresAt !== null) {
       const remainingMs = Math.max(0, user.expiresAt * 1000 - Date.now());
@@ -105,6 +125,13 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
 
   @OnEvent(IncidentEvents.STATUS_CHANGED)
   onStatusChanged(event: IncidentStatusChangedEvent): void {
+    // Every claimant joins, not just the lead, so they all get later
+    // incident events and tracking updates.
+    for (const claimant of event.claimants ?? []) {
+      this.server
+        .in(Rooms.user(claimant.user_id))
+        .socketsJoin(Rooms.incident(event.incidentId));
+    }
     this.emit(this.audience(event), IncidentEvents.STATUS_CHANGED, event);
   }
 
@@ -162,7 +189,6 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
     incident: IncidentCreatedEvent; // 🚨 Added this to pass the rich data
   }): void {
     for (const driver of event.nearbyDrivers) {
-      // 🚨 Spread the full incident payload + the specific peer distance
       this.emit([Rooms.user(driver.user_id)], 'incident.peer_nearby', {
         ...event.incident,
         distanceMeters: driver.distance_meters,
@@ -198,6 +224,25 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
     this.emit(rooms, ReportEvents.STATUS_CHANGED, event);
   }
 
+  private async rejoinIncidentRooms(
+    socket: Socket,
+    user: SocketUser,
+  ): Promise<void> {
+    try {
+      const incidentIds = await this.incidents.findActiveIncidentIdsForUser(
+        user.id,
+        user.role === Role.ADMIN ? user.commandCenterId : null,
+      );
+      if (socket.disconnected || incidentIds.length === 0) return;
+      await socket.join(incidentIds.map((id) => Rooms.incident(id)));
+    } catch (error) {
+      this.logger.error(
+        `Could not rejoin incident rooms for user ${user.id}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
   private audience(event: IncidentAudience): string[] {
     const rooms = [Rooms.role('super'), Rooms.incident(event.incidentId)];
     if (event.driverId) rooms.push(Rooms.user(event.driverId));
@@ -205,8 +250,76 @@ export class IncidentGateway implements OnGatewayInit, OnGatewayConnection {
     return rooms;
   }
 
+  /**
+   * Every event goes through here. A payload carrying a driver brief is sent
+   * socket by socket, so each recipient gets only what they may see.
+   */
   private emit(rooms: string[], name: string, payload: unknown): void {
-    this.server.to([...new Set(rooms)]).emit(name, payload);
+    const unique = [...new Set(rooms)];
+    if (!(payload as Partial<DriverPayload>).driver) {
+      this.server.to(unique).emit(name, payload);
+      return;
+    }
+
+    const event = payload as DriverPayload;
+    const id = event.incidentId;
+    const next = (this.pending.get(id) ?? Promise.resolve())
+      .then(() => this.emitMasked(unique, name, event))
+      .catch((error: unknown) => {
+        this.logger.error(
+          `Could not send ${name} for incident ${id}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      })
+      .finally(() => {
+        if (this.pending.get(id) === next) this.pending.delete(id);
+      });
+    this.pending.set(id, next);
+  }
+
+  private async emitMasked(
+    rooms: string[],
+    name: string,
+    payload: DriverPayload,
+  ): Promise<void> {
+    // Fail closed: if the preference can't be read, nobody but the driver
+    // gets personal details.
+    let policy = {
+      audiences: [] as string[],
+      adminCenterIds: [] as string[],
+    };
+    try {
+      policy = await this.incidents.findDriverViewPolicy(payload.incidentId);
+    } catch (error) {
+      this.logger.error(
+        `Could not read the sharing preference for ${payload.incidentId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+
+    const claimants = new Set((payload.claimants ?? []).map((c) => c.user_id));
+    const peers = new Set((payload.peers ?? []).map((p) => p.user_id));
+    const masked = {
+      ...payload,
+      driver: toIdentificationBrief(payload.driver),
+    };
+
+    const sockets = await this.server.in(rooms).fetchSockets();
+    for (const socket of sockets) {
+      const user = (socket.data as { user?: SocketUser }).user;
+      if (!user) continue;
+      const allowed = canSeeDriverDetails(policy.audiences, {
+        isSelf: user.id === payload.driverId,
+        isClaimant: user.role === Role.RESPONDER && claimants.has(user.id),
+        isAdmin:
+          user.role === Role.SUPER ||
+          (user.role === Role.ADMIN &&
+            user.commandCenterId !== null &&
+            policy.adminCenterIds.includes(user.commandCenterId)),
+        isRespondingPeer: user.role === Role.DRIVER && peers.has(user.id),
+      });
+      socket.emit(name, allowed ? payload : masked);
+    }
   }
 
   private async authenticate(socket: Socket): Promise<SocketUser> {

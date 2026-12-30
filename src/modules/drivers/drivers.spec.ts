@@ -31,6 +31,7 @@ import {
   toUserAccountPatch,
 } from './dto/patch-driver-profile.dto';
 import { ChangeDutyDto } from './dto/change-duty-driver.dto';
+import { RichDataAudienceEnum } from '../incidents/enums/rich-data-audience.enum';
 import { PasswordResetIdentityDto } from './dto/password-reset-identity.dto';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResetPasswordDto } from './dto/password-reset.dto';
@@ -796,6 +797,19 @@ describe('DriverService', () => {
       );
     });
 
+    test.each([[undefined], [[]], [[RichDataAudienceEnum.PEER]]])(
+      'passes the audience choice %j to the profile row',
+      async (chosen) => {
+        await service.createDriver(
+          makeCreateDto({ rich_data_audiences: chosen }),
+          verifiedAt,
+        );
+
+        const [, profileData] = repo.createDriverAccount.mock.calls[0];
+        expect(profileData.rich_data_audiences).toEqual(chosen);
+      },
+    );
+
     test('requires a password for local sign-up', async () => {
       await expect(
         service.createDriver(
@@ -986,6 +1000,16 @@ describe('DriverService', () => {
         'No fields provided to update',
       );
       expect(repo.patchDriverComposite).not.toHaveBeenCalled();
+    });
+
+    test('treats an empty audience list as a change', async () => {
+      await service.updateProfile(USER_ID, { rich_data_audiences: [] });
+
+      expect(repo.patchDriverComposite).toHaveBeenCalledWith(
+        USER_ID,
+        expect.anything(),
+        expect.objectContaining({ rich_data_audiences: [] }),
+      );
     });
 
     test('splits the dto into account and profile patches and returns the updated row', async () => {
@@ -1896,5 +1920,88 @@ describe('DriverController', () => {
         expect(mockHaversine).not.toHaveBeenCalled();
       },
     );
+  });
+});
+
+// ---------------------------------------------------------------------
+// rich_data_audiences: fetch, update, account creation
+// ---------------------------------------------------------------------
+describe('rich_data_audiences', () => {
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+  const parse = (metatype: typeof CreateDriverDto, value: object) =>
+    pipe.transform(value, { type: 'body', metatype }) as Promise<
+      Record<string, unknown>
+    >;
+
+  const fakeDb = () => {
+    const query = jest
+      .fn<(sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>>()
+      .mockResolvedValue({ rows: [{ id: 'new-id' }] });
+    const db = {
+      query,
+      withTransaction: (fn: (client: unknown) => unknown) => fn({ query }),
+    };
+    return { query, repo: new DriverRepository(db as never) };
+  };
+
+  test.each([
+    [[]],
+    [[RichDataAudienceEnum.ALL]],
+    [[RichDataAudienceEnum.RESPONDER, RichDataAudienceEnum.PEER]],
+  ])('registration accepts %j', async (audiences) => {
+    const result = await parse(CreateDriverDto, {
+      ...makeCreateDto(),
+      rich_data_audiences: audiences,
+    });
+    expect(result.rich_data_audiences).toEqual(audiences);
+  });
+
+  test.each([
+    [null],
+    ['all'],
+    [['everyone']],
+    [[RichDataAudienceEnum.PEER, RichDataAudienceEnum.PEER]],
+  ])('registration rejects %j', async (audiences) => {
+    await expect(
+      parse(CreateDriverDto, {
+        ...makeCreateDto(),
+        rich_data_audiences: audiences,
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  test('an update to [] reaches the profile patch', () => {
+    const patch = toDriverProfilePatch({ rich_data_audiences: [] });
+    expect(patch.rich_data_audiences).toEqual([]);
+  });
+
+  test('fetch casts the enum array to text[]', async () => {
+    const { query, repo } = fakeDb();
+    await repo.findProfileById('id');
+    expect(query.mock.calls[0][0]).toContain('p.rich_data_audiences::text[]');
+  });
+
+  test('update writes [] with the enum array cast', async () => {
+    const { query, repo } = fakeDb();
+    await repo.updateDriverProfile('id', { rich_data_audiences: [] });
+    expect(query.mock.calls[0][0]).toContain('::rich_data_audience[]');
+    expect(query.mock.calls[0][1]).toEqual(['id', []]);
+  });
+
+  test.each([
+    [undefined, null],
+    [[], []],
+    [[RichDataAudienceEnum.PEER], [RichDataAudienceEnum.PEER]],
+  ])('account creation stores %j as %j', async (chosen, stored) => {
+    const { query, repo } = fakeDb();
+    await repo.createDriverAccount(
+      {} as never,
+      { rich_data_audiences: chosen } as never,
+    );
+    const insert = query.mock.calls.find(([sql]) =>
+      sql.includes('INSERT INTO d_profile'),
+    );
+    expect(insert?.[0]).toContain('COALESCE($17');
+    expect(insert?.[1]?.[16]).toEqual(stored);
   });
 });

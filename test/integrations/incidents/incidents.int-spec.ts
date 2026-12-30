@@ -2,21 +2,10 @@
  * Incidents Module — Integration Tests
  *
  * Boots the real `IncidentModule` against the `.env.test` Postgres + Redis.
- *
- * Platform: this app runs on Fastify in prod. Boots with FastifyAdapter +
- * listen(0) so the Socket.IO gateway is up.
- *
- * Required globals (normally provided by AppModule):
- *   * ConfigModule.forRoot()       → ConfigService
- *   * EventEmitterModule.forRoot() → EventEmitter2
- *
- * ⚠️ Run `npm run migrate:up:test` before running this file — the
- * dispatch-wave radius constraint (1000..10000) depends on migration 011's
- * ALTER TABLE having been applied to the test DB.
+ * Run `npm run migrate:up:test` first (needs migrations through 024).
  *
  * Run via:  npm run test:int incidents.int-spec.ts
  */
-
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   FastifyAdapter,
@@ -29,13 +18,15 @@ import { IncidentModule } from '../../../src/modules/incidents/incidents.module'
 import { WaveDispatchService } from '../../../src/modules/wave-dispatch/wave-dispatch.service';
 import { IncidentService } from '../../../src/modules/incidents/incidents.service';
 import { IncidentRepository } from '../../../src/modules/incidents/incidents.repository';
+import { TrackingService } from '../../../src/modules/incidents/incident-tracking.service';
 import { DatabaseService } from '../../../src/database/database.service';
 import { RedisService } from '../../../src/modules/redis/redis.service';
-import type { DriverBrief } from '../../../src/modules/incidents/interfaces/driver-brief.interface';
+import { Role } from '../../../src/common/enums/role-enum';
 import {
   IncidentEvents,
   type IncidentCreatedEvent,
   type IncidentStatusChangedEvent,
+  type IncidentTrackingUpdatedEvent,
 } from '../../../src/modules/incidents/events/incident-events';
 import { TriggerSource } from '../../../src/modules/incidents/enums/trigger-source.enum';
 import { ThreatCategory } from '../../../src/modules/incidents/enums/threat-category.enum';
@@ -46,64 +37,28 @@ import { IncidentStatus } from '../../../src/modules/incidents/enums/incident-st
 import { ArrivalConfirmationMethod } from '../../../src/modules/incidents/enums/arrival-confirmation-method.enum';
 import { IncidentOutcome } from '../../../src/modules/incidents/enums/incident-outcome.enum';
 import { PeerResponseStatus } from '../../../src/modules/incidents/enums/peer-response-status.enum';
+import { EscalationReason } from '../../../src/modules/incidents/enums/escalation-reason.enum';
 import type { CreateIncidentDto } from '../../../src/modules/incidents/dto/create-incident.dto';
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
+import type { CreateIncidentReportDto } from '../../../src/modules/incidents/dto/create-incident-report.dto';
 
 const CC_ID = '11111111-1111-4111-8111-111111111111';
 const DRIVER_ID = '22222222-2222-4222-8222-222222222222';
-const PEER_DRIVER_ID = '33333333-3333-4333-8333-333333333333';
-const RESPONDER_1_ID = '44444444-4444-4444-8444-444444444444';
-const RESPONDER_2_ID = '55555555-5555-4555-8555-555555555555';
+const PEER_ID = '33333333-3333-4333-8333-333333333333';
+const R1 = '44444444-4444-4444-8444-444444444444';
+const R2 = '55555555-5555-4555-8555-555555555555';
+const R3 = '88888888-8888-4888-8888-888888888883';
+const R4 = '88888888-8888-4888-8888-888888888884';
 const ADMIN_ID = '66666666-6666-4666-8666-666666666666';
 const SUPER_ID = '77777777-7777-4777-8777-777777777777';
-const UNRELATED_DRIVER_ID = '99999999-9999-4999-8999-999999999999';
+const UNRELATED_ID = '99999999-9999-4999-8999-999999999999';
+const RESPONDERS = [R1, R2, R3, R4];
+/** Letters only: chck_f_name_format rejects digits. */
+const RESPONDER_NAMES = ['Alice', 'Bob', 'Carla', 'Daniel'];
+const USERS = [DRIVER_ID, PEER_ID, ...RESPONDERS, ADMIN_ID, SUPER_ID];
+const HERE = { latitude: 14.6, longitude: 121.0 };
+const FAR = { latitude: 14.61, longitude: 121.01 };
 
-const INCIDENT_LOCATION = { latitude: 14.6, longitude: 121.0 };
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-const flush = (): Promise<void> =>
-  new Promise((resolve) => setImmediate(resolve));
-
-async function waitFor<T>(
-  fn: () => Promise<T | null | undefined | false>,
-  opts: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
-): Promise<T> {
-  const { timeoutMs = 5_000, intervalMs = 50, label = 'condition' } = opts;
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const result = await fn();
-    if (result) return result;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
-}
-
-function captureOnce<T>(
-  emitter: EventEmitter2,
-  event: string,
-  timeoutMs = 3_000,
-): Promise<T> {
-  return Promise.race([
-    new Promise<T>((resolve) => emitter.once(event, (p: T) => resolve(p))),
-    new Promise<never>((_, reject) =>
-      setTimeout(
-        () =>
-          reject(
-            new Error(`Event '${event}' did not fire within ${timeoutMs}ms`),
-          ),
-        timeoutMs,
-      ),
-    ),
-  ]);
-}
-
-type TargetStatus =
+type Target =
   | 'DETECTED'
   | 'DISPATCHING'
   | 'CLAIMED'
@@ -112,942 +67,746 @@ type TargetStatus =
   | 'AWAITING_VERIFICATION'
   | 'ESCALATED';
 
-// ---------------------------------------------------------------------------
-// Suite
-// ---------------------------------------------------------------------------
+async function waitFor(
+  fn: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
 
 describe('Incidents Module (integration)', () => {
-  let app: NestFastifyApplication | undefined;
-  let moduleRef: TestingModule | undefined;
-
-  let incidentService: IncidentService;
-  let waveDispatch: WaveDispatchService;
+  let app: NestFastifyApplication;
+  let service: IncidentService;
   let repo: IncidentRepository;
+  let tracking: TrackingService;
+  let waves: WaveDispatchService;
   let db: DatabaseService;
   let redis: RedisService;
   let events: EventEmitter2;
 
-  // --- lifecycle ---------------------------------------------------------
-
   beforeAll(async () => {
-    moduleRef = await Test.createTestingModule({
+    const moduleRef: TestingModule = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env.test' }),
         EventEmitterModule.forRoot(),
         IncidentModule,
       ],
     }).compile();
-
     app = moduleRef.createNestApplication<NestFastifyApplication>(
       new FastifyAdapter({ logger: false }),
     );
     await app.listen(0, '127.0.0.1');
 
-    incidentService = moduleRef.get(IncidentService);
-    waveDispatch = moduleRef.get(WaveDispatchService);
+    service = moduleRef.get(IncidentService);
     repo = moduleRef.get(IncidentRepository);
+    tracking = moduleRef.get(TrackingService);
+    waves = moduleRef.get(WaveDispatchService);
     db = moduleRef.get(DatabaseService);
     redis = moduleRef.get(RedisService);
     events = moduleRef.get(EventEmitter2);
 
-    await truncateIncidentTables();
-    await seedFixtures();
-
-    await resetResponderGps();
+    await truncate();
+    await seed();
   });
 
   afterAll(async () => {
-    try {
-      if (redis) {
-        await redis.remove(RESPONDER_1_ID, 'responder');
-        await redis.remove(RESPONDER_2_ID, 'responder');
-        await redis.remove(PEER_DRIVER_ID, 'driver');
-        await redis.remove(DRIVER_ID, 'driver');
-      }
-    } catch {
-      /* ignore */
+    for (const id of RESPONDERS) await redis?.remove(id, 'responder');
+    for (const id of [DRIVER_ID, PEER_ID]) await redis?.remove(id, 'driver');
+    if (db) {
+      await truncate();
+      await unseed();
     }
-    try {
-      if (db) {
-        await truncateIncidentTables();
-        await teardownFixtures();
-      }
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (app) await app.close();
-    } catch {
-      /* ignore */
-    }
+    await app?.close();
   });
 
   beforeEach(async () => {
-    if (db) await truncateIncidentTables();
-    // 🚨 Reset GPS every test. Tests like `markArrived > farther than 30m`
-    // intentionally move or remove a responder to exercise the distance gate.
-    // Without this, every subsequent wave-1 dispatch silently skips them,
-    // and `claimIncident(RESPONDER_1)` later fails with a misleading
-    // "already claimed / offer no longer open" ConflictException.
-    if (redis) await resetResponderGps();
+    await truncate();
+    // Reset GPS every test: some tests move or remove a responder.
+    for (const id of RESPONDERS) await redis.update(id, 'responder', HERE);
+    for (const id of [DRIVER_ID, PEER_ID]) {
+      await redis.update(id, 'driver', HERE);
+    }
   });
 
   afterEach(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    if (waveDispatch) waveDispatch.onModuleDestroy();
-    await flush();
+    await new Promise((r) => setTimeout(r, 100));
+    waves?.onModuleDestroy();
   });
 
-  // --- shared helpers ----------------------------------------------------
+  // --- fixtures ----------------------------------------------------------
 
-  async function resetResponderGps(): Promise<void> {
-    await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-    await redis.update(RESPONDER_2_ID, 'responder', INCIDENT_LOCATION);
-    await redis.update(PEER_DRIVER_ID, 'driver', INCIDENT_LOCATION);
-    // The victim (DRIVER_ID) is physically at INCIDENT_LOCATION — that's
-    // where they raised the incident from. Including them in the Redis geo
-    // index mirrors production and lets the peer-dispatch victim-exclusion
-    // regression tests actually exercise the filter.
-    await redis.update(DRIVER_ID, 'driver', INCIDENT_LOCATION);
-  }
-
-  async function truncateIncidentTables(): Promise<void> {
+  async function truncate(): Promise<void> {
     await db.query(
-      `TRUNCATE
-         incident_peer_response,
-         incident_responder_assignment,
-         incident_dispatch_wave,
-         incident_escalation,
-         incident_report,
-         incident
-       CASCADE`,
+      `TRUNCATE incident_peer_response, incident_responder_assignment,
+         incident_dispatch_wave, incident_escalation, incident_report,
+         incident CASCADE`,
     );
   }
 
-  async function seedFixtures(): Promise<void> {
+  async function unseed(): Promise<void> {
     await db.query(`DELETE FROM user_account WHERE id = ANY($1::uuid[])`, [
-      [
-        DRIVER_ID,
-        PEER_DRIVER_ID,
-        RESPONDER_1_ID,
-        RESPONDER_2_ID,
-        ADMIN_ID,
-        SUPER_ID,
-      ],
+      USERS,
     ]);
     await db.query(`DELETE FROM command_center WHERE id = $1`, [CC_ID]);
+  }
 
+  async function seed(): Promise<void> {
+    await unseed();
     await db.query(
       `INSERT INTO command_center (id, name, type, branch, location)
        VALUES ($1, 'Test Barangay', 'barangay', 'Main',
                ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography)`,
-      [CC_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
+      [CC_ID, HERE.longitude, HERE.latitude],
     );
+    const user = (id: string, first: string, role: string, cc: string | null) =>
+      db.query(
+        `INSERT INTO user_account
+           (id, f_name, l_name, email, role, command_center_id,
+            password_hash, account_status)
+         VALUES ($1, $2, 'Test', $3, $4, $5, 'x', 'active')`,
+        [id, first, `${first.toLowerCase()}.int@bantai.local`, role, cc],
+      );
 
-    await db.query(
-      `INSERT INTO user_account
-         (id, f_name, l_name, email, role, password_hash, account_status)
-       VALUES ($1, 'John', 'Victim', 'victim.int@bantai.local',
-               'driver', 'x', 'active')`,
-      [DRIVER_ID],
-    );
-    await db.query(
-      `INSERT INTO d_profile
-         (user_id, service_provider, service_id, plate_number, blood_type,
-          license_number, license_expires_at, years_riding,
-          vehicle_model, vehicle_color, medical_conditions,
-          data_sharing_consented_at, duty_status)
-       VALUES ($1, 'angkas', 'angkas-12345', 'ABC 1234', 'O+',
-               'A-MT', CURRENT_DATE + INTERVAL '2 years', 3,
-               'Honda Click', 'Black', 'None',
-               now(), 'on_duty')`,
-      [DRIVER_ID],
-    );
+    await user(DRIVER_ID, 'John', 'driver', null);
+    await user(PEER_ID, 'Pat', 'driver', null);
+    for (const [i, id] of RESPONDERS.entries()) {
+      await user(id, RESPONDER_NAMES[i], 'responder', CC_ID);
+      await db.query(
+        `INSERT INTO r_profile (user_id, agency, availability)
+         VALUES ($1, 'barangay_tanod', 'on_duty')`,
+        [id],
+      );
+    }
+    await user(ADMIN_ID, 'Admin', 'admin', CC_ID);
+    await user(SUPER_ID, 'Super', 'super', null);
 
-    await db.query(
-      `INSERT INTO user_account
-         (id, f_name, l_name, email, role, password_hash, account_status)
-       VALUES ($1, 'Pat', 'Peer', 'peer.int@bantai.local',
-               'driver', 'x', 'active')`,
-      [PEER_DRIVER_ID],
-    );
-    await db.query(
-      `INSERT INTO d_profile
-         (user_id, service_provider, service_id, plate_number, blood_type,
-          license_number, license_expires_at, years_riding,
-          vehicle_model, vehicle_color, medical_conditions,
-          data_sharing_consented_at, duty_status)
-       VALUES ($1, 'joyride', 'joyride-67890', 'XYZ 9876', 'A+',
-               'A-MT', CURRENT_DATE + INTERVAL '2 years', 2,
-               'Yamaha NMAX', 'White', 'None',
-               now(), 'on_duty')`,
-      [PEER_DRIVER_ID],
-    );
-
-    await db.query(
-      `INSERT INTO user_account
-         (id, f_name, l_name, email, role, command_center_id,
-          password_hash, account_status)
-       VALUES
-         ($1, 'Alice', 'Responder', 'alice.int@bantai.local',
-          'responder', $3, 'x', 'active'),
-         ($2, 'Bob', 'Responder', 'bob.int@bantai.local',
-          'responder', $3, 'x', 'active')`,
-      [RESPONDER_1_ID, RESPONDER_2_ID, CC_ID],
-    );
-    await db.query(
-      `INSERT INTO r_profile (user_id, agency, availability, call_sign, rank)
-       VALUES ($1, 'police', 'on_duty', 'PCPT-1', 'PCPT')`,
-      [RESPONDER_1_ID],
-    );
-    await db.query(
-      `INSERT INTO r_profile (user_id, agency, availability)
-       VALUES ($1, 'barangay_tanod', 'on_duty')`,
-      [RESPONDER_2_ID],
-    );
-
-    await db.query(
-      `INSERT INTO user_account
-         (id, f_name, l_name, email, role, command_center_id,
-          password_hash, account_status)
-       VALUES
-         ($1, 'Admin', 'One', 'admin.int@bantai.local',
-          'admin', $3, 'x', 'active'),
-         ($2, 'Super', 'One', 'super.int@bantai.local',
-          'super', NULL, 'x', 'active')`,
-      [ADMIN_ID, SUPER_ID, CC_ID],
-    );
+    for (const [id, provider, serviceId, plate] of [
+      [DRIVER_ID, 'angkas', 'angkas-12345', 'ABC 1234'],
+      [PEER_ID, 'joyride', 'joyride-67890', 'XYZ 9876'],
+    ]) {
+      await db.query(
+        `INSERT INTO d_profile
+           (user_id, service_provider, service_id, plate_number, blood_type,
+            license_number, license_expires_at, years_riding, vehicle_model,
+            vehicle_color, medical_conditions, data_sharing_consented_at,
+            duty_status)
+         VALUES ($1, $2, $3, $4, 'O+', 'A-MT',
+                 CURRENT_DATE + INTERVAL '2 years', 3, 'Honda Click', 'Black',
+                 'None', now(), 'on_duty')`,
+        [id, provider, serviceId, plate],
+      );
+    }
   }
 
-  async function teardownFixtures(): Promise<void> {
-    await db.query(`DELETE FROM user_account WHERE id = ANY($1::uuid[])`, [
-      [
-        DRIVER_ID,
-        PEER_DRIVER_ID,
-        RESPONDER_1_ID,
-        RESPONDER_2_ID,
-        ADMIN_ID,
-        SUPER_ID,
-      ],
-    ]);
-    await db.query(`DELETE FROM command_center WHERE id = $1`, [CC_ID]);
-  }
+  // --- helpers -----------------------------------------------------------
 
-  const baseIncidentDto: CreateIncidentDto = {
+  const dto: CreateIncidentDto = {
     trigger_source: TriggerSource.MANUAL_SOS,
     threat_type: ThreatType.COLLISION,
     threat_category: ThreatCategory.ASSIST,
     severity: IncidentSeverity.MINOR,
-    location: INCIDENT_LOCATION,
+    location: HERE,
     evidence: [],
   };
 
-  /**
-   * Waits for RESPONDER_1's OFFERED row specifically. If Wave 1 skipped
-   * RESPONDER_1 (e.g. stale GPS from a prior test), this fails fast with a
-   * precise timeout instead of a misleading "already claimed" conflict when
-   * a later step tries to `claimIncident(RESPONDER_1)`.
-   */
-  async function createAndWaitForWave1(
-    dto: CreateIncidentDto = baseIncidentDto,
-  ): Promise<string> {
-    const id = await incidentService.createIncident(dto, DRIVER_ID);
+  const incident = async (id: string) => (await repo.findIncidentById(id))!;
+
+  async function assignmentStatus(
+    id: string,
+    responderId: string,
+  ): Promise<string | undefined> {
+    const { rows } = await db.query<{ status: string }>(
+      `SELECT status FROM incident_responder_assignment
+        WHERE incident_id = $1 AND responder_id = $2`,
+      [id, responderId],
+    );
+    return rows[0]?.status;
+  }
+
+  async function peerStatus(
+    id: string,
+    peerId = PEER_ID,
+  ): Promise<string | undefined> {
+    const { rows } = await db.query<{ status: string }>(
+      `SELECT status FROM incident_peer_response
+        WHERE incident_id = $1 AND peer_driver_id = $2`,
+      [id, peerId],
+    );
+    return rows[0]?.status;
+  }
+
+  /** Ensures the responder holds an offer, whatever the wave engine did. */
+  async function offer(id: string, responderId: string): Promise<void> {
+    if (await assignmentStatus(id, responderId)) return;
+    await repo
+      .createCenterAssignment(id, responderId, ADMIN_ID)
+      .catch(async (error) => {
+        if (!(await assignmentStatus(id, responderId))) throw error;
+      });
+  }
+
+  const setAssignment = (id: string, responderId: string, status: string) =>
+    db.query(
+      `UPDATE incident_responder_assignment SET status = $3
+        WHERE incident_id = $1 AND responder_id = $2`,
+      [id, responderId, status],
+    );
+
+  async function created(overrides: Partial<CreateIncidentDto> = {}) {
+    const id = await service.createIncident(
+      { ...dto, ...overrides },
+      DRIVER_ID,
+    );
     await waitFor(
-      async () => {
-        const r = await db.query<{ c: string }>(
-          `SELECT COUNT(*)::text AS c
-             FROM incident_responder_assignment
-            WHERE incident_id = $1
-              AND responder_id = $2
-              AND status = 'OFFERED'`,
-          [id, RESPONDER_1_ID],
-        );
-        return Number(r.rows[0]?.c ?? 0) > 0;
-      },
-      { label: `wave-1 OFFERED for RESPONDER_1 on incident ${id}` },
+      async () => (await assignmentStatus(id, R1)) === 'OFFERED',
+      'wave-1 offer for R1',
+    );
+    await waitFor(
+      async () => (await peerStatus(id)) !== undefined,
+      'peer notification',
     );
     return id;
   }
 
-  async function insertRawIncident(
+  async function claim(id: string, ...responderIds: string[]) {
+    for (const responderId of responderIds) {
+      await offer(id, responderId);
+      await service.claimIncident(id, responderId);
+    }
+  }
+
+  const arrive = (id: string, responderId: string) =>
+    service.markArrived(
+      id,
+      responderId,
+      ArrivalConfirmationMethod.MANUAL,
+      responderId,
+    );
+
+  const resolve = (id: string, by = R1, outcome = IncidentOutcome.CONFIRMED) =>
+    service.resolveIncident(id, outcome, by);
+
+  const escalate = (id: string, by = R1) =>
+    service.escalateIncident(
+      id,
+      CC_ID,
+      EscalationReason.MANUAL_INTERVENTION,
+      by,
+    );
+
+  /** Raw INSERT with overridable columns, for DB constraint tests. */
+  function rawInsert(overrides: Record<string, unknown> = {}) {
+    const values: Record<string, unknown> = {
+      driver_id: DRIVER_ID,
+      trigger_source: 'MANUAL_SOS',
+      threat_type: 'COLLISION',
+      threat_category: 'ASSIST',
+      threat_level: 'CLEAR',
+      severity: 'MINOR',
+      ...overrides,
+    };
+    const columns = Object.keys(values);
+    return db.query<{ id: string }>(
+      `INSERT INTO incident (location, ${columns.join(', ')})
+       VALUES (ST_SetSRID(ST_MakePoint(121.0, 14.6), 4326)::geography,
+               ${columns.map((_, i) => `$${i + 1}`).join(', ')})
+       RETURNING id`,
+      Object.values(values),
+    );
+  }
+
+  /**
+   * Builds an incident at a target status, with a matching assignment row
+   * for the claimant (authorization reads the assignment table).
+   */
+  async function at(
+    target: Target,
     opts: {
-      threat_category?: 'ASSIST' | 'DE_ESCALATABLE' | 'HAZARD';
-      threat_type?: string;
-      threat_level?: 'ACTIVE_THREAT' | 'DE_ESCALATED' | 'CLEAR';
+      category?: 'ASSIST' | 'DE_ESCALATABLE' | 'HAZARD';
+      claimant?: string;
       severity?: string;
-      targetStatus?: TargetStatus;
-      claimed_by_id?: string;
       verified?: boolean;
     } = {},
   ): Promise<string> {
-    const threat_category = opts.threat_category ?? 'ASSIST';
-    const threat_type =
-      opts.threat_type ?? (threat_category === 'HAZARD' ? 'GUN' : 'COLLISION');
-    const threat_level =
-      opts.threat_level ??
-      (threat_category === 'ASSIST' ? 'CLEAR' : 'ACTIVE_THREAT');
-    const severity = opts.severity ?? 'MINOR';
-    const target = opts.targetStatus ?? 'DETECTED';
-    const claimed_by_id = opts.claimed_by_id ?? RESPONDER_1_ID;
-
-    const { rows } = await db.query<{ id: string }>(
-      `INSERT INTO incident (
-         driver_id, location, trigger_source, threat_type, threat_category,
-         threat_level, severity, status, outcome
-       ) VALUES (
-         $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-         'MANUAL_SOS', $4, $5, $6, $7, 'DETECTED', 'unresolved'
-       ) RETURNING id`,
-      [
-        DRIVER_ID,
-        INCIDENT_LOCATION.longitude,
-        INCIDENT_LOCATION.latitude,
-        threat_type,
-        threat_category,
-        threat_level,
-        severity,
-      ],
-    );
+    const category = opts.category ?? 'ASSIST';
+    const claimant = opts.claimant ?? R1;
+    const { rows } = await rawInsert({
+      threat_category: category,
+      threat_type: category === 'HAZARD' ? 'GUN' : 'COLLISION',
+      threat_level: category === 'ASSIST' ? 'CLEAR' : 'ACTIVE_THREAT',
+      severity: opts.severity ?? 'MINOR',
+    });
     const id = rows[0].id;
+    const move = (status: string) =>
+      db.query(`UPDATE incident SET status = $2 WHERE id = $1`, [id, status]);
 
     if (target === 'DETECTED') return id;
-
-    await db.query(`UPDATE incident SET status='DISPATCHING' WHERE id=$1`, [
-      id,
-    ]);
+    await move('DISPATCHING');
     if (target === 'DISPATCHING') return id;
 
+    await repo.createCenterAssignment(id, claimant, ADMIN_ID);
     await db.query(
-      `UPDATE incident
-          SET status='CLAIMED', claimed_by_id=$2, claimed_at=now()
+      `UPDATE incident SET status='CLAIMED', claimed_by_id=$2, claimed_at=now()
         WHERE id=$1`,
-      [id, claimed_by_id],
+      [id, claimant],
     );
+    await setAssignment(id, claimant, 'CLAIMED');
     if (target === 'CLAIMED') return id;
 
-    await db.query(`UPDATE incident SET status='EN_ROUTE' WHERE id=$1`, [id]);
+    await move('EN_ROUTE');
+    await setAssignment(id, claimant, 'EN_ROUTE');
     if (target === 'EN_ROUTE') return id;
 
-    await db.query(`UPDATE incident SET status='ON_SCENE' WHERE id=$1`, [id]);
-
+    await move('ON_SCENE');
+    await repo.markArrived(
+      id,
+      claimant,
+      ArrivalConfirmationMethod.MANUAL,
+      claimant,
+    );
     if (opts.verified) {
-      const verifier =
-        claimed_by_id === RESPONDER_1_ID ? RESPONDER_2_ID : RESPONDER_1_ID;
       await db.query(
         `UPDATE incident SET verified_by_id=$2, verified_at=now() WHERE id=$1`,
-        [id, verifier],
+        [id, claimant === R1 ? R2 : R1],
       );
     }
-
     if (target === 'ON_SCENE') return id;
 
-    await db.query(
-      `UPDATE incident SET status='AWAITING_VERIFICATION' WHERE id=$1`,
-      [id],
-    );
+    await move('AWAITING_VERIFICATION');
     if (target === 'AWAITING_VERIFICATION') return id;
-
-    await db.query(`UPDATE incident SET status='ESCALATED' WHERE id=$1`, [id]);
+    await move('ESCALATED');
     return id;
   }
 
-  // =======================================================================
-  // Section 1 — createIncident: service business rules
-  // =======================================================================
-
-  describe('createIncident — service business rules', () => {
-    test('persists DETECTED incident with raw fields', async () => {
-      const id = await incidentService.createIncident(
-        baseIncidentDto,
-        DRIVER_ID,
+  /** updated_at is trigger-maintained, so user triggers are paused. */
+  async function backdate(id: string): Promise<void> {
+    await db.query(`ALTER TABLE incident DISABLE TRIGGER USER`);
+    try {
+      await db.query(
+        `UPDATE incident SET updated_at = now() - INTERVAL '11 minutes'
+          WHERE id = $1`,
+        [id],
       );
-      const incident = await repo.findIncidentById(id);
-      expect(incident).toMatchObject({
-        id,
+    } finally {
+      await db.query(`ALTER TABLE incident ENABLE TRIGGER USER`);
+    }
+  }
+
+  // =======================================================================
+  describe('createIncident', () => {
+    test('persists a DETECTED incident', async () => {
+      const id = await service.createIncident(dto, DRIVER_ID);
+      expect(await incident(id)).toMatchObject({
         driver_id: DRIVER_ID,
         status: IncidentStatus.DETECTED,
-        trigger_source: TriggerSource.MANUAL_SOS,
-        threat_category: ThreatCategory.ASSIST,
-        threat_type: ThreatType.COLLISION,
-        severity: IncidentSeverity.MINOR,
         threat_level: ThreatLevel.CLEAR,
+        severity: IncidentSeverity.MINOR,
       });
     });
 
-    test('non-ASSIST incidents default threat_level to ACTIVE_THREAT', async () => {
-      const dto = {
-        ...baseIncidentDto,
-        threat_category: ThreatCategory.DE_ESCALATABLE,
-        threat_type: ThreatType.CONFRONTATION,
-      };
-      const id = await incidentService.createIncident(dto, DRIVER_ID);
-      expect((await repo.findIncidentById(id))?.threat_level).toBe(
-        ThreatLevel.ACTIVE_THREAT,
+    test('non-ASSIST defaults to ACTIVE_THREAT', async () => {
+      const id = await service.createIncident(
+        {
+          ...dto,
+          threat_type: ThreatType.CONFRONTATION,
+          threat_category: ThreatCategory.DE_ESCALATABLE,
+        },
+        DRIVER_ID,
       );
+      expect((await incident(id)).threat_level).toBe(ThreatLevel.ACTIVE_THREAT);
     });
 
-    test('rejects GUN threat_type unless threat_category is HAZARD', async () => {
-      await expect(
-        incidentService.createIncident(
-          {
-            ...baseIncidentDto,
-            threat_type: ThreatType.GUN,
-            threat_category: ThreatCategory.ASSIST,
-          },
-          DRIVER_ID,
-        ),
-      ).rejects.toThrow(/GUN and BLADE/);
-    });
-
-    test('rejects BLADE threat_type unless threat_category is HAZARD', async () => {
-      await expect(
-        incidentService.createIncident(
-          {
-            ...baseIncidentDto,
-            threat_type: ThreatType.BLADE,
-            threat_category: ThreatCategory.DE_ESCALATABLE,
-          },
-          DRIVER_ID,
-        ),
-      ).rejects.toThrow(/GUN and BLADE/);
-    });
-
-    test('rejects CONFRONTATION threat_type with ASSIST category', async () => {
-      await expect(
-        incidentService.createIncident(
-          {
-            ...baseIncidentDto,
-            threat_type: ThreatType.CONFRONTATION,
-            threat_category: ThreatCategory.ASSIST,
-          },
-          DRIVER_ID,
-        ),
-      ).rejects.toThrow(/CONFRONTATION/);
-    });
-
-    test('rejects EDGE_AI trigger without confidence_level', async () => {
-      const dto = {
-        ...baseIncidentDto,
-        trigger_source: TriggerSource.EDGE_AI,
-        confidence_level: null,
-      } as unknown as CreateIncidentDto;
-      await expect(
-        incidentService.createIncident(dto, DRIVER_ID),
-      ).rejects.toThrow(/confidence_level/);
-    });
-
-    test('rejects non-CENTER_MANUAL incident with null driver', async () => {
-      await expect(
-        incidentService.createIncident(baseIncidentDto, null),
-      ).rejects.toThrow(/which rider/);
-    });
-
-    test('emits incident.created with the full rich driver payload', async () => {
-      const captured = captureOnce<IncidentCreatedEvent>(
-        events,
-        IncidentEvents.CREATED,
+    test('emits incident.created with the full driver payload', async () => {
+      const captured = new Promise<IncidentCreatedEvent>((r) =>
+        events.once(IncidentEvents.CREATED, r),
       );
-      await incidentService.createIncident(baseIncidentDto, DRIVER_ID);
+      await service.createIncident(dto, DRIVER_ID);
       const event = await captured;
-
-      const driver = event.driver as DriverBrief;
-      expect(driver).toMatchObject({
+      expect(event.driver).toMatchObject({
         user_id: DRIVER_ID,
-        f_name: 'John',
         visibility: 'full',
-        service_provider: 'angkas',
         plate_number: 'ABC 1234',
-        blood_type: 'O+',
       });
       expect(event.claimedById).toBeNull();
-      expect(event.responder).toBeNull();
-      expect(event.peers).toEqual([]);
+    });
+
+    test.each([
+      ['GUN as ASSIST', { threat_type: ThreatType.GUN }, /GUN and BLADE/],
+      ['BLADE as ASSIST', { threat_type: ThreatType.BLADE }, /GUN and BLADE/],
+      [
+        'CONFRONTATION as ASSIST',
+        { threat_type: ThreatType.CONFRONTATION },
+        /CONFRONTATION/,
+      ],
+      [
+        'EDGE_AI without confidence',
+        { trigger_source: TriggerSource.EDGE_AI },
+        /confidence_level/,
+      ],
+    ])('rejects %s', async (_name, overrides, message) => {
+      await expect(
+        service.createIncident({ ...dto, ...overrides }, DRIVER_ID),
+      ).rejects.toThrow(message);
+    });
+
+    test('rejects a missing driver', async () => {
+      await expect(service.createIncident(dto, null)).rejects.toThrow(
+        /which rider/,
+      );
     });
   });
 
   // =======================================================================
-  // Section 2 — createIncident: DB-level constraints
-  // =======================================================================
-
-  describe('createIncident — DB constraints', () => {
-    test('rejects INSERT with a status outside DETECTED/DISPATCHING', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity, status, outcome
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'MANUAL_SOS', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR',
-             'RESOLVED', 'confirmed'
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/incident must be created in/);
+  describe('DB constraints', () => {
+    test.each([
+      [{ status: 'RESOLVED', outcome: 'confirmed' }, /must be created in/],
+      [
+        { threat_type: 'GUN', threat_level: 'ACTIVE_THREAT' },
+        /chck_incident_weapon_is_hazard/,
+      ],
+      [
+        { threat_type: 'CONFRONTATION' },
+        /chck_incident_confrontation_not_assist/,
+      ],
+      [{ trigger_source: 'EDGE_AI' }, /chck_incident_edge_ai_confidence/],
+      [
+        { trigger_source: 'EDGE_AI', confidence_level: 1.5 },
+        /chck_incident_confidence_range/,
+      ],
+      [{ driver_id: null }, /chck_incident_driver_required/],
+      [{ evidence: '[{}]' }, /chck_incident_evidence_valid/],
+      [{ evidence: '[{"key": ""}]' }, /chck_incident_evidence_valid/],
+    ])('rejects %o', async (overrides, message) => {
+      await expect(rawInsert(overrides)).rejects.toThrow(message);
     });
 
-    test('rejects GUN + ASSIST at the DB level', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'MANUAL_SOS', 'GUN', 'ASSIST', 'ACTIVE_THREAT', 'MINOR'
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_weapon_is_hazard/);
-    });
-
-    test('rejects CONFRONTATION + ASSIST at the DB level', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'MANUAL_SOS', 'CONFRONTATION', 'ASSIST', 'CLEAR', 'MINOR'
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_confrontation_not_assist/);
-    });
-
-    test('rejects EDGE_AI without confidence_level at the DB level', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity, confidence_level
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'EDGE_AI', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR', NULL
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_edge_ai_confidence/);
-    });
-
-    test('rejects confidence_level out of [0, 1]', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity, confidence_level
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'EDGE_AI', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR', 1.5
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_confidence_range/);
-    });
-
-    test('rejects MANUAL_SOS without driver_id', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             location, trigger_source, threat_type, threat_category,
-             threat_level, severity
-           ) VALUES (
-             ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
-             'MANUAL_SOS', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR'
-           )`,
-          [INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_driver_required/);
-    });
-
-    test('accepts CENTER_MANUAL without driver_id', async () => {
-      const result = await db.query<{ id: string }>(
-        `INSERT INTO incident (
-           location, trigger_source, threat_type, threat_category,
-           threat_level, severity
-         ) VALUES (
-           ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
-           'CENTER_MANUAL', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR'
-         ) RETURNING id`,
-        [INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-      );
-      expect(result.rows[0]?.id).toBeDefined();
-    });
-
-    test('rejects evidence with an object missing both key and url', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity, evidence
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'MANUAL_SOS', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR',
-             '[{}]'::jsonb
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_evidence_valid/);
-    });
-
-    test('rejects evidence with a blank key', async () => {
-      await expect(
-        db.query(
-          `INSERT INTO incident (
-             driver_id, location, trigger_source, threat_type, threat_category,
-             threat_level, severity, evidence
-           ) VALUES (
-             $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-             'MANUAL_SOS', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR',
-             '[{"key": ""}]'::jsonb
-           )`,
-          [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-        ),
-      ).rejects.toThrow(/chck_incident_evidence_valid/);
-    });
-
-    test('accepts evidence with a valid key and/or url', async () => {
-      const result = await db.query<{ id: string }>(
-        `INSERT INTO incident (
-           driver_id, location, trigger_source, threat_type, threat_category,
-           threat_level, severity, evidence
-         ) VALUES (
-           $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-           'MANUAL_SOS', 'COLLISION', 'ASSIST', 'CLEAR', 'MINOR',
-           '[{"key": "incidents/x/front.mp4"}, {"url": "https://x/y.jpg"}]'::jsonb
-         ) RETURNING id`,
-        [DRIVER_ID, INCIDENT_LOCATION.longitude, INCIDENT_LOCATION.latitude],
-      );
-      expect(result.rows[0]?.id).toBeDefined();
+    test.each([
+      { driver_id: null, trigger_source: 'CENTER_MANUAL' },
+      { evidence: '[{"key": "a.mp4"}, {"url": "https://x/y.jpg"}]' },
+    ])('accepts %o', async (overrides) => {
+      expect((await rawInsert(overrides)).rows[0]?.id).toBeDefined();
     });
   });
 
   // =======================================================================
-  // Section 3 — lifecycle guard: legal vs illegal transitions
-  // =======================================================================
+  describe('lifecycle guard', () => {
+    const move = (id: string, status: string) =>
+      db.query(`UPDATE incident SET status = $2 WHERE id = $1`, [id, status]);
 
-  describe('lifecycle guard — transitions', () => {
-    test('rejects RESOLVED → any transition', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await db.query(
-        `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-        [id, RESPONDER_1_ID],
-      );
-
-      await expect(
-        db.query(`UPDATE incident SET status='CLAIMED' WHERE id=$1`, [id]),
-      ).rejects.toThrow(/illegal incident status transition RESOLVED/);
-    });
-
-    test('rejects DISPATCHING → EN_ROUTE (must claim first)', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      await expect(
-        db.query(`UPDATE incident SET status='EN_ROUTE' WHERE id=$1`, [id]),
-      ).rejects.toThrow(
-        /illegal incident status transition DISPATCHING -> EN_ROUTE/,
+    test.each([
+      ['DETECTED', 'ON_SCENE'],
+      ['DISPATCHING', 'EN_ROUTE'],
+    ] as const)('rejects %s -> %s', async (from, to) => {
+      await expect(move(await at(from), to)).rejects.toThrow(
+        /illegal incident status transition/,
       );
     });
 
-    test('rejects DETECTED → RESOLVED (must go through the lifecycle)', async () => {
-      const id = await insertRawIncident();
-      await expect(
-        db.query(
-          `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-          [id, RESPONDER_1_ID],
-        ),
-      ).rejects.toThrow(/illegal incident status transition DETECTED/);
+    test('rejects leaving RESOLVED', async () => {
+      const id = await at('ON_SCENE');
+      await resolve(id);
+      await expect(move(id, 'CLAIMED')).rejects.toThrow(/illegal incident/);
     });
 
-    test('auto-stamps on_scene_at when transitioning to ON_SCENE', async () => {
-      const id = await insertRawIncident({ targetStatus: 'EN_ROUTE' });
-      expect((await repo.findIncidentById(id))?.on_scene_at).toBeNull();
+    test('stamps on_scene_at and resolved_at', async () => {
+      const id = await at('EN_ROUTE');
+      await arrive(id, R1);
+      expect((await incident(id)).on_scene_at).toBeInstanceOf(Date);
+      await resolve(id);
+      expect((await incident(id)).resolved_at).toBeInstanceOf(Date);
+    });
 
-      await db.query(`UPDATE incident SET status='ON_SCENE' WHERE id=$1`, [id]);
-      expect((await repo.findIncidentById(id))?.on_scene_at).toBeInstanceOf(
-        Date,
+    test('rejects CLAIMED without claimed_by_id', async () => {
+      await expect(move(await at('DISPATCHING'), 'CLAIMED')).rejects.toThrow(
+        /chck_incident_claim_consistency/,
       );
     });
 
-    test('auto-stamps resolved_at on RESOLVED', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await db.query(
-        `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-        [id, RESPONDER_1_ID],
-      );
-      expect((await repo.findIncidentById(id))?.resolved_at).toBeInstanceOf(
-        Date,
-      );
-    });
-
-    test('rejects UPDATE to CLAIMED without claimed_by_id', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      await expect(
-        db.query(`UPDATE incident SET status='CLAIMED' WHERE id=$1`, [id]),
-      ).rejects.toThrow(/chck_incident_claim_consistency/);
-    });
-
-    test('CLAIMED → DISPATCHING releases the claim and clears stamps', async () => {
-      // The lifecycle guard intentionally nulls claimed_by_id / claimed_at /
-      // on_scene_at when the status goes back to DISPATCHING — that's the
-      // release-and-re-wave path that `standDown()` relies on.
-      const id = await insertRawIncident({ targetStatus: 'CLAIMED' });
-
-      const before = await repo.findIncidentById(id);
-      expect(before?.claimed_by_id).toBe(RESPONDER_1_ID);
-      expect(before?.claimed_at).toBeInstanceOf(Date);
-
-      await db.query(`UPDATE incident SET status='DISPATCHING' WHERE id=$1`, [
-        id,
-      ]);
-
-      const after = await repo.findIncidentById(id);
-      expect(after?.status).toBe(IncidentStatus.DISPATCHING);
-      expect(after?.claimed_by_id).toBeNull();
-      expect(after?.claimed_at).toBeNull();
-      expect(after?.on_scene_at).toBeNull();
+    test('releasing to DISPATCHING clears the claim', async () => {
+      const id = await at('CLAIMED');
+      await move(id, 'DISPATCHING');
+      expect(await incident(id)).toMatchObject({
+        claimed_by_id: null,
+        claimed_at: null,
+        on_scene_at: null,
+      });
+      expect(await assignmentStatus(id, R1)).toBe('STOOD_DOWN');
     });
   });
 
   // =======================================================================
-  // Section 4 — DB triggers
-  // =======================================================================
-
-  describe('DB triggers', () => {
-    test('promotes DETECTED → DISPATCHING on first dispatch-wave insert', async () => {
-      const id = await insertRawIncident();
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.DETECTED,
+  describe('dispatch waves', () => {
+    const insert = (id: string, radius: number) =>
+      db.query(
+        `INSERT INTO incident_dispatch_wave
+           (incident_id, wave_number, radius_meters) VALUES ($1, 1, $2)`,
+        [id, radius],
       );
 
-      await db.query(
-        `INSERT INTO incident_dispatch_wave (incident_id, wave_number, radius_meters)
-         VALUES ($1, 1, 1000)`,
+    test('first wave promotes DETECTED to DISPATCHING', async () => {
+      const id = await at('DETECTED');
+      await insert(id, 1000);
+      expect((await incident(id)).status).toBe(IncidentStatus.DISPATCHING);
+    });
+
+    test.each([500, 15000])('rejects radius %d', async (radius) => {
+      await expect(insert(await at('DETECTED'), radius)).rejects.toThrow(
+        /chck_wave_radius_range/,
+      );
+    });
+
+    test('accepts 10000 and numbers waves in order', async () => {
+      const id = await at('DISPATCHING');
+      for (const radius of [1000, 4000, 10000]) {
+        await repo.createDispatchWave(id, radius);
+      }
+      const { rows } = await db.query<{ wave_number: number }>(
+        `SELECT wave_number FROM incident_dispatch_wave
+          WHERE incident_id = $1 ORDER BY wave_number`,
         [id],
       );
-
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.DISPATCHING,
-      );
-    });
-
-    test('assignment CLAIMED → incident.claimed_by_id + status', async () => {
-      const id = await createAndWaitForWave1();
-      await db.query(
-        `UPDATE incident_responder_assignment
-            SET status='CLAIMED'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_1_ID],
-      );
-
-      const inc = await repo.findIncidentById(id);
-      expect(inc?.status).toBe(IncidentStatus.CLAIMED);
-      expect(inc?.claimed_by_id).toBe(RESPONDER_1_ID);
-    });
-
-    test('assignment STOOD_DOWN from CLAIMED → incident back to DISPATCHING', async () => {
-      const id = await createAndWaitForWave1();
-      await db.query(
-        `UPDATE incident_responder_assignment
-            SET status='CLAIMED'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_1_ID],
-      );
-      await db.query(
-        `UPDATE incident_responder_assignment
-            SET status='STOOD_DOWN'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_1_ID],
-      );
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.DISPATCHING,
-      );
-    });
-
-    test('rejects second CLAIMED assignment (uq_ira_one_active_claim)', async () => {
-      const id = await createAndWaitForWave1();
-      await db.query(
-        `UPDATE incident_responder_assignment
-            SET status='CLAIMED'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_1_ID],
-      );
-
-      await expect(
-        db.query(
-          `UPDATE incident_responder_assignment
-              SET status='CLAIMED'
-            WHERE incident_id=$1 AND responder_id=$2`,
-          [id, RESPONDER_2_ID],
-        ),
-      ).rejects.toThrow(/uq_ira_one_active_claim/);
-    });
-
-    test('rejects dispatch-wave radius below 1000', async () => {
-      const id = await insertRawIncident();
-      await expect(
-        db.query(
-          `INSERT INTO incident_dispatch_wave (incident_id, wave_number, radius_meters)
-           VALUES ($1, 1, 500)`,
-          [id],
-        ),
-      ).rejects.toThrow(/chck_wave_radius_range/);
-    });
-
-    test('rejects dispatch-wave radius above 10000', async () => {
-      const id = await insertRawIncident();
-      await expect(
-        db.query(
-          `INSERT INTO incident_dispatch_wave (incident_id, wave_number, radius_meters)
-           VALUES ($1, 1, 15000)`,
-          [id],
-        ),
-      ).rejects.toThrow(/chck_wave_radius_range/);
-    });
-
-    test('accepts dispatch-wave radius of 10000 (upper bound)', async () => {
-      // Preflight: the test DB must have migration 011 applied (constraint
-      // widened from 1000..3000 to 1000..10000). If this fails, run
-      // `npm run migrate:up:test` first.
-      const { rows: constraintRows } = await db.query<{ def: string }>(
-        `SELECT pg_get_constraintdef(c.oid) AS def
-           FROM pg_constraint c
-          WHERE c.conname = 'chck_wave_radius_range'`,
-      );
-      expect(constraintRows[0]?.def).toMatch(/10000/);
-
-      const id = await insertRawIncident();
-      const result = await db.query<{ id: string }>(
-        `INSERT INTO incident_dispatch_wave (incident_id, wave_number, radius_meters)
-         VALUES ($1, 1, 10000) RETURNING id`,
-        [id],
-      );
-      expect(result.rows[0]?.id).toBeDefined();
-    });
-
-    test('createDispatchWave increments wave_number per call', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-
-      const w1 = await repo.createDispatchWave(id, 1000);
-      const w2 = await repo.createDispatchWave(id, 4000);
-      const w3 = await repo.createDispatchWave(id, 10000);
-
-      expect(w1).not.toBe(w2);
-      expect(w2).not.toBe(w3);
-
-      const rows = await db.query<{
-        wave_number: number;
-        radius_meters: number;
-      }>(
-        `SELECT wave_number, radius_meters
-           FROM incident_dispatch_wave
-          WHERE incident_id = $1
-          ORDER BY wave_number ASC`,
-        [id],
-      );
-      expect(rows.rows.map((r) => r.wave_number)).toEqual([1, 2, 3]);
-      expect(rows.rows.map((r) => r.radius_meters)).toEqual([
-        1000, 4000, 10000,
-      ]);
+      expect(rows.map((r) => r.wave_number)).toEqual([1, 2, 3]);
     });
   });
 
   // =======================================================================
-  // Section 5 — resolve safety gate (DB)
+  describe('multi-claim', () => {
+    test('first claim stamps the lead', async () => {
+      const id = await created();
+      await claim(id, R1);
+      expect(await incident(id)).toMatchObject({
+        status: IncidentStatus.CLAIMED,
+        claimed_by_id: R1,
+      });
+      expect((await incident(id)).claimed_at).toBeInstanceOf(Date);
+    });
+
+    test('other offers stay open and the lead does not change', async () => {
+      const id = await created();
+      await offer(id, R2);
+      await claim(id, R1);
+      expect(await assignmentStatus(id, R2)).toBe('OFFERED');
+      await claim(id, R2);
+      expect((await incident(id)).claimed_by_id).toBe(R1);
+    });
+
+    test('a fourth claim is rejected', async () => {
+      const id = await created();
+      await claim(id, R1, R2, R3);
+      await expect(claim(id, R4)).rejects.toThrow(/3 active claimants/);
+      expect(await assignmentStatus(id, R4)).toBe('OFFERED');
+    });
+
+    test('the DB trigger enforces the cap on raw updates', async () => {
+      const id = await created();
+      await claim(id, R1, R2, R3);
+      await offer(id, R4);
+      await expect(setAssignment(id, R4, 'CLAIMED')).rejects.toThrow(
+        /already has 3 active claimants/,
+      );
+    });
+
+    test('concurrent claims: exactly three of four win', async () => {
+      const id = await created();
+      for (const r of RESPONDERS) await offer(id, r);
+      const results = await Promise.allSettled(
+        RESPONDERS.map((r) => service.claimIncident(id, r)),
+      );
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+      expect(await repo.getActiveResponderIdsOnIncident(id)).toHaveLength(3);
+    });
+
+    test('rejects a repeat claim and a never-offered user', async () => {
+      const id = await created();
+      await claim(id, R1);
+      for (const user of [R1, ADMIN_ID]) {
+        await expect(service.claimIncident(id, user)).rejects.toThrow(
+          /no longer open/,
+        );
+      }
+    });
+
+    test('emits status_changed with every claimant', async () => {
+      const id = await created();
+      await claim(id, R1);
+      const captured = new Promise<IncidentStatusChangedEvent>((r) =>
+        events.once(IncidentEvents.STATUS_CHANGED, r),
+      );
+      await claim(id, R2);
+      const event = await captured;
+      expect(event.claimants?.map((c) => c.user_id).sort()).toEqual(
+        [R1, R2].sort(),
+      );
+      expect(event.responder?.user_id).toBe(R1);
+    });
+
+    test('lead stand-down rotates and the status aggregates', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await service.markEnRoute(id, R1);
+      expect((await incident(id)).status).toBe(IncidentStatus.EN_ROUTE);
+      await service.standDown(id, R1);
+      expect(await incident(id)).toMatchObject({
+        status: IncidentStatus.CLAIMED,
+        claimed_by_id: R2,
+      });
+      await service.standDown(id, R2);
+      expect((await incident(id)).status).toBe(IncidentStatus.DISPATCHING);
+    });
+
+    test('a stood-down slot can be refilled', async () => {
+      const id = await created();
+      await claim(id, R1, R2, R3);
+      await service.standDown(id, R2);
+      await expect(claim(id, R4)).resolves.toBeUndefined();
+    });
+  });
+
   // =======================================================================
-
-  describe('resolve — safety gate (DB)', () => {
-    test('rejects resolve of HAZARD incident without verification', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
-      });
-      await expect(
-        db.query(
-          `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-          [id, RESPONDER_1_ID],
-        ),
-      ).rejects.toThrow(/chck_incident_resolution_safety_gate/);
-    });
-
-    test('rejects resolve of DE_ESCALATABLE + ACTIVE_THREAT without verification', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'DE_ESCALATABLE',
-        threat_level: 'ACTIVE_THREAT',
-        targetStatus: 'ON_SCENE',
-      });
-      await expect(
-        db.query(
-          `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-          [id, RESPONDER_1_ID],
-        ),
-      ).rejects.toThrow(/chck_incident_resolution_safety_gate/);
-    });
-
-    test('allows resolve of ASSIST without verification', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      const result = await db.query(
-        `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-        [id, RESPONDER_1_ID],
+  describe('movement', () => {
+    test('en route requires a claim', async () => {
+      const id = await created();
+      await expect(service.markEnRoute(id, R1)).rejects.toThrow(
+        /after claiming/,
       );
-      expect(result.rowCount).toBe(1);
     });
 
-    test('allows resolve of DE_ESCALATABLE + DE_ESCALATED without verification', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'DE_ESCALATABLE',
-        threat_level: 'DE_ESCALATED',
-        targetStatus: 'ON_SCENE',
-      });
-      const result = await db.query(
-        `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-        [id, RESPONDER_1_ID],
-      );
-      expect(result.rowCount).toBe(1);
-    });
-
-    test('allows resolve of HAZARD once verified', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
-        verified: true,
-      });
-      const result = await db.query(
-        `UPDATE incident SET status='RESOLVED', outcome='confirmed', resolved_by_id=$2 WHERE id=$1`,
-        [id, RESPONDER_1_ID],
-      );
-      expect(result.rowCount).toBe(1);
-    });
-
-    test('rejects resolve with outcome=unresolved', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
+    test.each([
+      ['too far', () => redis.update(R1, 'responder', FAR), /within 30m/],
+      ['no fix', () => redis.remove(R1, 'responder'), /No fresh GPS fix/],
+    ])('GPS arrival fails: %s', async (_name, setup, message) => {
+      const id = await at('EN_ROUTE');
+      await setup();
       await expect(
-        db.query(
-          `UPDATE incident SET status='RESOLVED', outcome='unresolved', resolved_by_id=$2 WHERE id=$1`,
-          [id, RESPONDER_1_ID],
-        ),
-      ).rejects.toThrow(/chck_incident_resolved_has_outcome/);
+        service.markArrived(id, R1, ArrivalConfirmationMethod.GPS, null),
+      ).rejects.toThrow(message);
+      expect((await incident(id)).status).toBe(IncidentStatus.EN_ROUTE);
     });
 
-    test('rejects verification where verifier == claimant', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
-        claimed_by_id: RESPONDER_1_ID,
-      });
-      await expect(
-        db.query(
-          `UPDATE incident SET verified_by_id=$2, verified_at=now() WHERE id=$1`,
-          [id, RESPONDER_1_ID],
-        ),
-      ).rejects.toThrow(/chck_incident_verifier_not_claimant/);
+    test('GPS arrival succeeds on site', async () => {
+      const id = await at('EN_ROUTE');
+      await service.markArrived(id, R1, ArrivalConfirmationMethod.GPS, null);
+      expect((await incident(id)).status).toBe(IncidentStatus.ON_SCENE);
     });
 
-    test('rejects UPDATE with verified_at but no verified_by_id', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
+    test('cannot stand down after arriving or without a claim', async () => {
+      const id = await at('ON_SCENE');
+      for (const r of [R1, R2]) {
+        await expect(service.standDown(id, r)).rejects.toThrow(
+          /only stand down before arriving/,
+        );
+      }
+    });
+  });
+
+  // =======================================================================
+  describe('tracking', () => {
+    test('an en-route lead stays live after another arrives', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await service.markEnRoute(id, R1);
+      await arrive(id, R2);
+      await redis.update(R1, 'responder', FAR);
+      const result = await tracking.computeTracking(id);
+      expect(result).toMatchObject({ responder_id: R1, is_live: true });
+      expect(result?.distance_meters).toBeGreaterThan(30);
+    });
+
+    test('an arrived lead has zero ETA', async () => {
+      const id = await at('ON_SCENE');
+      expect(await tracking.computeTracking(id)).toMatchObject({
+        eta_seconds: 0,
+        is_live: false,
       });
+    });
+
+    test('a GPS ping updates a non-lead claimant', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      const updates: IncidentTrackingUpdatedEvent[] = [];
+      const listener = (event: IncidentTrackingUpdatedEvent) => {
+        updates.push(event);
+      };
+      events.on(IncidentEvents.TRACKING_UPDATED, listener);
+      try {
+        await redis.update(R2, 'responder', FAR);
+        await waitFor(
+          () =>
+            updates.some((e) => e.incidentId === id && e.responderId === R2),
+          'tracking update for R2',
+        );
+      } finally {
+        events.off(IncidentEvents.TRACKING_UPDATED, listener);
+      }
+    });
+  });
+
+  // =======================================================================
+  describe('verification', () => {
+    test('an arrived claimant can request it', async () => {
+      const id = await at('ON_SCENE');
+      await service.requestVerification(id, R1);
+      expect((await incident(id)).status).toBe(
+        IncidentStatus.AWAITING_VERIFICATION,
+      );
+    });
+
+    test('an unarrived claimant cannot request it', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await arrive(id, R1);
+      await expect(service.requestVerification(id, R2)).rejects.toThrow(
+        /arrived responder/,
+      );
+    });
+
+    test('no active claimant can verify, lead or not', async () => {
+      const id = await created({
+        threat_type: ThreatType.GUN,
+        threat_category: ThreatCategory.HAZARD,
+      });
+      await claim(id, R1, R2);
+      await arrive(id, R1);
+      await service.requestVerification(id, R1);
+      for (const r of [R1, R2]) {
+        await expect(service.verifyIncident(id, r)).rejects.toThrow(
+          /actively responding/,
+        );
+        await expect(
+          db.query(
+            `UPDATE incident SET verified_by_id=$2, verified_at=now()
+              WHERE id=$1`,
+            [id, r],
+          ),
+        ).rejects.toThrow(/active claimant|verifier_not_claimant/);
+      }
+    });
+
+    test.each([R2, ADMIN_ID, SUPER_ID])('%s can verify', async (verifier) => {
+      const id = await at('AWAITING_VERIFICATION', { category: 'HAZARD' });
+      await service.verifyIncident(id, verifier, 'ok');
+      expect(await incident(id)).toMatchObject({
+        verified_by_id: verifier,
+        verification_notes: 'ok',
+      });
+    });
+
+    test.each([
+      [DRIVER_ID, 'AWAITING_VERIFICATION', /Only a responder/],
+      [R2, 'ON_SCENE', /not waiting for verification/],
+    ] as const)('%s cannot verify at %s', async (user, target, message) => {
+      const id = await at(target, { category: 'HAZARD' });
+      await expect(service.verifyIncident(id, user)).rejects.toThrow(message);
+    });
+
+    test('verified_at without verified_by_id is rejected', async () => {
+      const id = await at('ON_SCENE', { category: 'HAZARD' });
       await expect(
         db.query(`UPDATE incident SET verified_at=now() WHERE id=$1`, [id]),
       ).rejects.toThrow(/chck_incident_verification_pair/);
@@ -1055,881 +814,408 @@ describe('Incidents Module (integration)', () => {
   });
 
   // =======================================================================
-  // Section 6 — claim
-  // =======================================================================
-
-  describe('claimIncident', () => {
-    test('transitions to CLAIMED and stamps claimed_by_id + claimed_at', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
-      const incident = await repo.findIncidentById(id);
-      expect(incident).toMatchObject({
-        status: IncidentStatus.CLAIMED,
-        claimed_by_id: RESPONDER_1_ID,
+  describe('resolve', () => {
+    test.each([R1, ADMIN_ID, SUPER_ID])('%s can resolve', async (user) => {
+      const id = await at('ON_SCENE');
+      await resolve(id, user);
+      expect(await incident(id)).toMatchObject({
+        status: IncidentStatus.RESOLVED,
+        resolved_by_id: user,
       });
-      expect(incident?.claimed_at).toBeInstanceOf(Date);
     });
 
-    test('emits incident.status_changed with the rich responder payload', async () => {
-      const id = await createAndWaitForWave1();
+    test('a non-lead claimant can resolve', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await arrive(id, R1);
+      await expect(resolve(id, R2)).resolves.toBeUndefined();
+      expect(await peerStatus(id)).toBe('stood_down');
+    });
 
-      const captured = captureOnce<IncidentStatusChangedEvent>(
-        events,
-        IncidentEvents.STATUS_CHANGED,
+    test('an en_route peer is stood down', async () => {
+      const id = await created();
+      await service.recordPeerResponse(
+        id,
+        PEER_ID,
+        PeerResponseStatus.EN_ROUTE,
       );
-
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      const event = await captured;
-
-      expect(event.status).toBe(IncidentStatus.CLAIMED);
-      expect(event.claimedById).toBe(RESPONDER_1_ID);
-      expect(event.responder).not.toBeNull();
-      expect(event.responder?.user_id).toBe(RESPONDER_1_ID);
-      expect(event.responder?.agency).toBe('police');
-      expect(event.driver?.visibility).toBe('full');
-      expect(event.driver?.plate_number).toBe('ABC 1234');
+      await claim(id, R1);
+      await arrive(id, R1);
+      await resolve(id);
+      expect(await peerStatus(id)).toBe('stood_down');
     });
 
-    test('voids other offers as LOST_RACE', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
-      const [loser] = await db
-        .query<{ status: string }>(
-          `SELECT status FROM incident_responder_assignment
-            WHERE incident_id=$1 AND responder_id=$2`,
-          [id, RESPONDER_2_ID],
-        )
-        .then((r) => r.rows);
-      expect(loser?.status).toBe('LOST_RACE');
-    });
-
-    test('concurrent claims — exactly one responder wins', async () => {
-      const id = await createAndWaitForWave1();
-
-      const results = await Promise.allSettled([
-        incidentService.claimIncident(id, RESPONDER_1_ID),
-        incidentService.claimIncident(id, RESPONDER_2_ID),
-      ]);
-
-      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-      expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
-
-      const incident = await repo.findIncidentById(id);
-      expect([RESPONDER_1_ID, RESPONDER_2_ID]).toContain(
-        incident?.claimed_by_id,
+    test('a non-claimant cannot resolve', async () => {
+      await expect(resolve(await at('ON_SCENE'), R2)).rejects.toThrow(
+        /Only an active claimant/,
       );
     });
 
-    test('cannot claim an already-claimed incident', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
+    test('needs a real outcome', async () => {
       await expect(
-        incidentService.claimIncident(id, RESPONDER_2_ID),
-      ).rejects.toThrow(/already claimed|no longer open/);
+        resolve(await at('ON_SCENE'), R1, IncidentOutcome.UNRESOLVED),
+      ).rejects.toThrow(/real outcome/);
     });
 
-    test('cannot claim an incident the responder was never offered', async () => {
-      const id = await createAndWaitForWave1();
-      await expect(incidentService.claimIncident(id, ADMIN_ID)).rejects.toThrow(
-        /already claimed|no longer open/,
-      );
-    });
-  });
-
-  // =======================================================================
-  // Section 7 — markEnRoute / markArrived
-  // =======================================================================
-
-  describe('markEnRoute', () => {
-    test('succeeds after claim', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.markEnRoute(id, RESPONDER_1_ID);
-
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.EN_ROUTE,
-      );
-    });
-
-    test('rejects before claim', async () => {
-      const id = await createAndWaitForWave1();
-      await expect(
-        incidentService.markEnRoute(id, RESPONDER_1_ID),
-      ).rejects.toThrow(/only head to the scene after claiming/);
-    });
-  });
-
-  describe('markArrived', () => {
-    async function claimAndEnRoute(): Promise<string> {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.markEnRoute(id, RESPONDER_1_ID);
-      return id;
-    }
-
-    test('rejects when the responder is farther than 30m', async () => {
-      const id = await claimAndEnRoute();
-      await redis.update(RESPONDER_1_ID, 'responder', {
-        latitude: INCIDENT_LOCATION.latitude + 0.01,
-        longitude: INCIDENT_LOCATION.longitude + 0.01,
+    test('a HAZARD needs verification', async () => {
+      const id = await at('ON_SCENE', { category: 'HAZARD' });
+      await expect(resolve(id)).rejects.toThrow(/verification/);
+      const verified = await at('ON_SCENE', {
+        category: 'HAZARD',
+        verified: true,
       });
+      await expect(resolve(verified)).resolves.toBeUndefined();
+    });
 
+    test('the DB safety gate blocks an unverified HAZARD', async () => {
+      const id = await at('ON_SCENE', { category: 'HAZARD' });
       await expect(
-        incidentService.markArrived(
-          id,
-          RESPONDER_1_ID,
-          ArrivalConfirmationMethod.GPS,
-          null,
+        db.query(
+          `UPDATE incident SET status='RESOLVED', outcome='confirmed',
+                  resolved_by_id=$2 WHERE id=$1`,
+          [id, R1],
         ),
-      ).rejects.toThrow(/Must be within 30m|must be within 30m/);
-    });
-
-    test('rejects when the responder has no fresh GPS fix', async () => {
-      const id = await claimAndEnRoute();
-      await redis.remove(RESPONDER_1_ID, 'responder');
-
-      await expect(
-        incidentService.markArrived(
-          id,
-          RESPONDER_1_ID,
-          ArrivalConfirmationMethod.GPS,
-          null,
-        ),
-      ).rejects.toThrow(/No fresh GPS fix/);
-    });
-
-    test('succeeds with GPS fix at the incident location', async () => {
-      const id = await claimAndEnRoute();
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.GPS,
-        null,
-      );
-
-      const inc = await repo.findIncidentById(id);
-      expect(inc?.status).toBe(IncidentStatus.ON_SCENE);
-      expect(inc?.on_scene_at).toBeInstanceOf(Date);
+      ).rejects.toThrow(/chck_incident_resolution_safety_gate/);
     });
   });
 
   // =======================================================================
-  // Section 8 — requestVerification / verify
-  // =======================================================================
-
-  describe('verify — service + DB', () => {
-    test('claimant can request verification once on scene', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.markEnRoute(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-
-      await incidentService.requestVerification(id, RESPONDER_1_ID);
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.AWAITING_VERIFICATION,
-      );
-    });
-
-    test('claimant cannot verify their own incident', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'AWAITING_VERIFICATION',
-      });
-
-      await expect(
-        incidentService.verifyIncident(id, RESPONDER_1_ID, 'ok'),
-      ).rejects.toThrow(/cannot verify an incident you claimed/);
-    });
-
-    test('other responder can verify', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'AWAITING_VERIFICATION',
-      });
-      await incidentService.verifyIncident(id, RESPONDER_2_ID, 'confirmed');
-
-      const inc = await repo.findIncidentById(id);
-      expect(inc?.verified_by_id).toBe(RESPONDER_2_ID);
-      expect(inc?.verified_at).toBeInstanceOf(Date);
-      expect(inc?.verification_notes).toBe('confirmed');
-    });
-
-    test('admin can verify', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'AWAITING_VERIFICATION',
-      });
-      await incidentService.verifyIncident(id, ADMIN_ID, 'admin sign-off');
-      expect((await repo.findIncidentById(id))?.verified_by_id).toBe(ADMIN_ID);
-    });
-
-    test('super can verify', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'AWAITING_VERIFICATION',
-      });
-      await incidentService.verifyIncident(id, SUPER_ID, 'super sign-off');
-      expect((await repo.findIncidentById(id))?.verified_by_id).toBe(SUPER_ID);
-    });
-
-    test('cannot verify an incident not in AWAITING_VERIFICATION', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
-      });
-      await expect(
-        incidentService.verifyIncident(id, RESPONDER_2_ID, 'too early'),
-      ).rejects.toThrow(/not waiting for verification/);
-    });
-  });
-
-  // =======================================================================
-  // Section 9 — stand down
-  // =======================================================================
-
-  describe('standDown', () => {
-    test('claimant can stand down before arriving (CLAIMED → DISPATCHING)', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.standDown(id, RESPONDER_1_ID);
-
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.DISPATCHING,
-      );
-    });
-
-    test('cannot stand down after arriving', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.markEnRoute(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-
-      await expect(
-        incidentService.standDown(id, RESPONDER_1_ID),
-      ).rejects.toThrow(/only stand down before arriving/);
-    });
-
-    test('non-claimant cannot stand down', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
-      await expect(
-        incidentService.standDown(id, RESPONDER_2_ID),
-      ).rejects.toThrow(/only stand down before arriving/);
-    });
-  });
-
-  // =======================================================================
-  // Section 10 — cancel
-  // =======================================================================
-
   describe('cancel', () => {
-    test('claimant can cancel a CLAIMED incident', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.cancelIncident(id, RESPONDER_1_ID);
-
-      const inc = await repo.findIncidentById(id);
-      expect(inc?.status).toBe(IncidentStatus.CANCELLED);
-      expect(inc?.cancelled_at).toBeInstanceOf(Date);
+    test('stands down every claimant and peer', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await service.cancelIncident(id, DRIVER_ID);
+      expect((await incident(id)).cancelled_at).toBeInstanceOf(Date);
+      expect(await assignmentStatus(id, R1)).toBe('STOOD_DOWN');
+      expect(await assignmentStatus(id, R2)).toBe('STOOD_DOWN');
+      expect(await peerStatus(id)).toBe('stood_down');
     });
 
-    test('cannot cancel a RESOLVED incident', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
+    test('rejects a closed incident', async () => {
+      const id = await at('ON_SCENE');
+      await resolve(id);
+      await expect(service.cancelIncident(id, R1)).rejects.toThrow(
+        /already closed/,
       );
-
-      await expect(
-        incidentService.cancelIncident(id, RESPONDER_1_ID),
-      ).rejects.toThrow(/already closed/);
-    });
-
-    test('cancelling stands down NOTIFIED peers (regression)', async () => {
-      const id = await createAndWaitForWave1();
-      const before = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(before.rows[0]?.status).toBe('notified');
-
-      await incidentService.cancelIncident(id, RESPONDER_1_ID);
-
-      const after = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(after.rows[0]?.status).toBe('stood_down');
     });
   });
 
   // =======================================================================
-  // Section 11 — peer stand-down regression
-  // =======================================================================
+  describe('threat level and severity', () => {
+    const level = (id: string, by: string, to = ThreatLevel.DE_ESCALATED) =>
+      service.updateThreatLevel(id, to, by);
+    const severity = (id: string, by: string) =>
+      service.updateSeverity(id, IncidentSeverity.SERIOUS, by);
 
-  describe('peer stand-down on terminal status (regression)', () => {
-    test('NOTIFIED peer → stood_down on resolve', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-
-      const before = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(before.rows[0]?.status).toBe('notified');
-
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-
-      const after = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(after.rows[0]?.status).toBe('stood_down');
-    });
-
-    test('EN_ROUTE peer → stood_down on resolve', async () => {
-      const id = await createAndWaitForWave1();
-      await db.query(
-        `UPDATE incident_peer_response
-            SET status='en_route', responded_at=now()
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-
-      const after = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id=$1 AND peer_driver_id=$2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(after.rows[0]?.status).toBe('stood_down');
-    });
-  });
-
-  // =======================================================================
-  // Section 12 — peer response edge cases
-  // =======================================================================
-
-  describe('recordPeerResponse', () => {
-    test('physical response on HAZARD incident is rejected (service-level)', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'DISPATCHING',
+    test('a claimant can update both', async () => {
+      const id = await at('CLAIMED', { category: 'DE_ESCALATABLE' });
+      await level(id, R1);
+      await severity(id, R1);
+      expect(await incident(id)).toMatchObject({
+        threat_level: ThreatLevel.DE_ESCALATED,
+        severity: IncidentSeverity.SERIOUS,
       });
-      await db.query(
-        `INSERT INTO incident_peer_response
-           (incident_id, peer_driver_id, status)
-         VALUES ($1, $2, 'notified')`,
-        [id, PEER_DRIVER_ID],
-      );
-
-      await expect(
-        incidentService.recordPeerResponse(
-          id,
-          PEER_DRIVER_ID,
-          PeerResponseStatus.EN_ROUTE,
-        ),
-      ).rejects.toThrow(/too dangerous/);
     });
 
-    test('response on RESOLVED incident is rejected', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await db.query(
-        `INSERT INTO incident_peer_response
-           (incident_id, peer_driver_id, status)
-         VALUES ($1, $2, 'notified')`,
-        [id, PEER_DRIVER_ID],
-      );
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-
-      await expect(
-        incidentService.recordPeerResponse(
-          id,
-          PEER_DRIVER_ID,
-          PeerResponseStatus.ACKNOWLEDGED,
-        ),
-      ).rejects.toThrow(/already closed/);
+    test('a non-claimant can update neither', async () => {
+      const id = await at('CLAIMED', { category: 'DE_ESCALATABLE' });
+      await expect(level(id, R2)).rejects.toThrow(/Only an active claimant/);
+      await expect(severity(id, R2)).rejects.toThrow(/Only an active claimant/);
     });
+
+    test('a closed incident cannot be updated', async () => {
+      const id = await at('ON_SCENE');
+      await resolve(id);
+      await expect(level(id, R1, ThreatLevel.ACTIVE_THREAT)).rejects.toThrow(
+        /already closed/,
+      );
+      await expect(severity(id, R1)).rejects.toThrow(/already closed/);
+    });
+
+    test.each([ThreatLevel.ACTIVE_THREAT, ThreatLevel.DE_ESCALATED])(
+      'peers stay committed when the level becomes %s',
+      async (to) => {
+        const id = await at('CLAIMED');
+        await db.query(
+          `INSERT INTO incident_peer_response
+             (incident_id, peer_driver_id, status, responded_at)
+           VALUES ($1, $2, 'en_route', now())`,
+          [id, PEER_ID],
+        );
+        await level(id, R1, to);
+        expect(await peerStatus(id)).toBe('en_route');
+      },
+    );
   });
 
   // =======================================================================
-  // Section 12b — peer dispatch: victim exclusion (regression)
-  // =======================================================================
-
-  describe('peer dispatch victim exclusion (regression)', () => {
-    test('victim is excluded from incident_peer_response even at the incident location', async () => {
-      // DRIVER_ID (victim) and PEER_DRIVER_ID are both at
-      // INCIDENT_LOCATION in Redis (see resetResponderGps). Without the
-      // victim-exclusion filter in PeerDispatchService, findNearby would
-      // return both, filterOnDutyDrivers would pass both, and both would
-      // end up in incident_peer_response — the victim would then get
-      // incident.peer_nearby socket events about their own incident and
-      // could peer-respond to it (hitting the single-commitment gate on
-      // every subsequent legitimate peer call).
-      const id = await createAndWaitForWave1();
-
-      // Wait for peer dispatch to complete so PEER_DRIVER_ID's row exists.
-      await waitFor(
-        async () => {
-          const r = await db.query<{ c: string }>(
-            `SELECT COUNT(*)::text AS c
-               FROM incident_peer_response
-              WHERE incident_id = $1 AND peer_driver_id = $2`,
-            [id, PEER_DRIVER_ID],
-          );
-          return Number(r.rows[0]?.c ?? 0) > 0;
-        },
-        { label: 'PEER_DRIVER_ID notified about the incident' },
-      );
-
-      // The peer was notified (proves peer dispatch actually ran).
-      const peerRow = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id = $1 AND peer_driver_id = $2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(peerRow.rows[0]?.status).toBe('notified');
-
-      // The victim was NOT — even though they're at the incident location.
-      const victimRow = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id = $1 AND peer_driver_id = $2`,
-        [id, DRIVER_ID],
-      );
-      expect(victimRow.rows).toHaveLength(0);
-    });
-
-    test('victim cannot record a peer response to their own incident', async () => {
-      // Belt-and-braces: even if a legacy/alternate-path insert
-      // re-introduces a self-row (incident_id, peer_driver_id = victim),
-      // the service-level gate in IncidentService.recordPeerResponse must
-      // refuse it outright.
-      const id = await createAndWaitForWave1();
-
-      await db.query(
-        `INSERT INTO incident_peer_response
-           (incident_id, peer_driver_id, status)
-         VALUES ($1, $2, 'notified')`,
-        [id, DRIVER_ID],
-      );
-
+  describe('peers', () => {
+    test('the victim is never notified and cannot respond', async () => {
+      const id = await created();
+      expect(await peerStatus(id)).toBe('notified');
+      expect(await peerStatus(id, DRIVER_ID)).toBeUndefined();
       await expect(
-        incidentService.recordPeerResponse(
+        service.recordPeerResponse(
           id,
           DRIVER_ID,
           PeerResponseStatus.ACKNOWLEDGED,
         ),
       ).rejects.toThrow(/own incident/);
     });
-  });
 
-  // =======================================================================
-  // Section 13 — resolve role matrix
-  // =======================================================================
-
-  describe('resolve — role matrix', () => {
-    test('claimant can resolve an ASSIST incident', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.RESOLVED,
-      );
-    });
-
-    test('admin can resolve', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        ADMIN_ID,
-      );
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.RESOLVED,
-      );
-    });
-
-    test('super can resolve', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        SUPER_ID,
-      );
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.RESOLVED,
-      );
-    });
-
-    test('non-claimant responder cannot resolve', async () => {
-      const id = await insertRawIncident({
-        targetStatus: 'ON_SCENE',
-        claimed_by_id: RESPONDER_1_ID,
-      });
+    test.each([
+      { severity: IncidentSeverity.UNKNOWN },
+      {
+        threat_type: ThreatType.GUN,
+        threat_category: ThreatCategory.HAZARD,
+      },
+    ])('any incident is open to peers: %o', async (overrides) => {
+      const id = await created(overrides);
       await expect(
-        incidentService.resolveIncident(
-          id,
-          IncidentOutcome.CONFIRMED,
-          RESPONDER_2_ID,
+        service.recordPeerResponse(id, PEER_ID, PeerResponseStatus.EN_ROUTE),
+      ).resolves.toBeUndefined();
+    });
+
+    test('one physical commitment at a time', async () => {
+      const first = await created();
+      await service.recordPeerResponse(
+        first,
+        PEER_ID,
+        PeerResponseStatus.EN_ROUTE,
+      );
+      const second = await created();
+      await expect(
+        service.recordPeerResponse(
+          second,
+          PEER_ID,
+          PeerResponseStatus.EN_ROUTE,
         ),
-      ).rejects.toThrow(/Only the claimant/);
+      ).rejects.toThrow(/another incident/);
     });
 
-    test('HAZARD resolve without verification → needs_verification', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'HAZARD',
-        targetStatus: 'ON_SCENE',
-      });
+    test('rejects a closed incident', async () => {
+      const id = await at('ON_SCENE');
+      await resolve(id);
       await expect(
-        incidentService.resolveIncident(
+        service.recordPeerResponse(
           id,
-          IncidentOutcome.CONFIRMED,
-          RESPONDER_1_ID,
-        ),
-      ).rejects.toThrow(/verification/);
-    });
-
-    test('outcome=unresolved → invalid_outcome', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await expect(
-        incidentService.resolveIncident(
-          id,
-          IncidentOutcome.UNRESOLVED,
-          RESPONDER_1_ID,
-        ),
-      ).rejects.toThrow(/real outcome/);
-    });
-  });
-
-  // =======================================================================
-  // Section 14 — threat level / severity update
-  // =======================================================================
-
-  describe('updateThreatLevel & updateSeverity', () => {
-    test('claimant can update threat level', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'DE_ESCALATABLE',
-        threat_level: 'ACTIVE_THREAT',
-        targetStatus: 'CLAIMED',
-      });
-      await incidentService.updateThreatLevel(
-        id,
-        ThreatLevel.DE_ESCALATED,
-        RESPONDER_1_ID,
-      );
-      expect((await repo.findIncidentById(id))?.threat_level).toBe(
-        ThreatLevel.DE_ESCALATED,
-      );
-    });
-
-    test('non-claimant responder cannot update threat level', async () => {
-      const id = await insertRawIncident({
-        threat_category: 'DE_ESCALATABLE',
-        threat_level: 'ACTIVE_THREAT',
-        targetStatus: 'CLAIMED',
-        claimed_by_id: RESPONDER_1_ID,
-      });
-      await expect(
-        incidentService.updateThreatLevel(
-          id,
-          ThreatLevel.DE_ESCALATED,
-          RESPONDER_2_ID,
-        ),
-      ).rejects.toThrow(/not found, already closed, or already/);
-    });
-
-    test('RESOLVED incident cannot update threat level', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-      await expect(
-        incidentService.updateThreatLevel(
-          id,
-          ThreatLevel.ACTIVE_THREAT,
-          RESPONDER_1_ID,
-        ),
-      ).rejects.toThrow(/already closed/);
-    });
-
-    test('claimant can update severity', async () => {
-      const id = await insertRawIncident({
-        targetStatus: 'CLAIMED',
-        severity: 'MINOR',
-      });
-      await incidentService.updateSeverity(
-        id,
-        IncidentSeverity.SERIOUS,
-        RESPONDER_1_ID,
-      );
-      expect((await repo.findIncidentById(id))?.severity).toBe(
-        IncidentSeverity.SERIOUS,
-      );
-    });
-
-    test('RESOLVED incident cannot update severity', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-      await expect(
-        incidentService.updateSeverity(
-          id,
-          IncidentSeverity.CRITICAL,
-          RESPONDER_1_ID,
+          PEER_ID,
+          PeerResponseStatus.ACKNOWLEDGED,
         ),
       ).rejects.toThrow(/already closed/);
     });
   });
 
   // =======================================================================
-  // Section 15 — escalate + assign
-  // =======================================================================
-
-  describe('escalate + assignResponderByCenter', () => {
-    test('claimant can escalate and a row is created', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
-      const escalationId = await incidentService.escalateIncident(
-        id,
-        CC_ID,
-        'MANUAL_INTERVENTION' as never,
-        RESPONDER_1_ID,
-        'requesting backup',
-      );
-
-      expect(escalationId).toBeDefined();
-      expect((await repo.findIncidentById(id))?.status).toBe(
-        IncidentStatus.ESCALATED,
-      );
-
-      const rows = await db.query<{ reason: string }>(
-        `SELECT reason FROM incident_escalation WHERE incident_id=$1`,
-        [id],
-      );
-      expect(rows.rows).toHaveLength(1);
+  describe('escalation', () => {
+    test('a claimant can escalate, once', async () => {
+      const id = await created();
+      await claim(id, R1);
+      await expect(escalate(id)).resolves.toEqual(expect.any(String));
+      expect((await incident(id)).status).toBe(IncidentStatus.ESCALATED);
+      await expect(escalate(id)).rejects.toThrow(/already escalated/);
     });
 
-    test('cannot escalate a RESOLVED incident', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
+    test('rejects a non-claimant and a resolved incident', async () => {
+      const id = await at('ON_SCENE');
+      await expect(escalate(id, R2)).rejects.toThrow(/Only an active claimant/);
+      await resolve(id);
+      await expect(escalate(id)).rejects.toThrow(/not found/);
+    });
 
+    test.each([
+      ['arrived', IncidentStatus.ON_SCENE],
+      ['en route', IncidentStatus.EN_ROUTE],
+    ])(
+      'a new claim after escalation follows a responder who is %s',
+      async (state, expected) => {
+        const id = await created();
+        await claim(id, R1);
+        if (state === 'arrived') await arrive(id, R1);
+        else await service.markEnRoute(id, R1);
+        await escalate(id);
+        await claim(id, R2);
+        expect((await incident(id)).status).toBe(expected);
+      },
+    );
+
+    const sweep = (id: string) =>
+      service.escalateIncident(id, CC_ID, EscalationReason.SLA_TIMEOUT, null);
+
+    test('SLA escalates an unclaimed incident', async () => {
+      const id = await at('DISPATCHING');
+      await expect(sweep(id)).resolves.toEqual(expect.any(String));
+    });
+
+    test.each(['CLAIMED', 'EN_ROUTE'] as const)(
+      'SLA escalates a stalled %s incident but not a fresh one',
+      async (target) => {
+        const id = await at(target);
+        await expect(sweep(id)).rejects.toThrow(/cannot be escalated/);
+        expect(await repo.findStalledClaims(600)).not.toContain(id);
+        await backdate(id);
+        expect(await repo.findStalledClaims(600)).toContain(id);
+        await expect(sweep(id)).resolves.toEqual(expect.any(String));
+      },
+    );
+
+    test('SLA ignores an old incident with an arrived responder', async () => {
+      const id = await at('ON_SCENE');
+      await backdate(id);
+      await expect(sweep(id)).rejects.toThrow(/cannot be escalated/);
+      expect(await repo.findStalledClaims(600)).not.toContain(id);
+    });
+
+    test('center assignment: escalated only, once per responder', async () => {
       await expect(
-        incidentService.escalateIncident(
-          id,
-          CC_ID,
-          'MANUAL_INTERVENTION' as never,
-          RESPONDER_1_ID,
-        ),
-      ).rejects.toThrow(/already/);
-    });
-
-    test('admin can assign a responder on ESCALATED incident', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ESCALATED' });
-      const assignmentId = await incidentService.assignResponderByCenter(
-        id,
-        RESPONDER_1_ID,
-        ADMIN_ID,
-      );
-      expect(assignmentId).toBeDefined();
-    });
-
-    test('cannot assign on non-ESCALATED incident', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await expect(
-        incidentService.assignResponderByCenter(id, RESPONDER_1_ID, ADMIN_ID),
+        service.assignResponderByCenter(await at('ON_SCENE'), R2, ADMIN_ID),
       ).rejects.toThrow(/Only escalated/);
-    });
-
-    test('rejects duplicate assignment (uq_assignment_per_responder)', async () => {
-      const id = await insertRawIncident({ targetStatus: 'ESCALATED' });
-      await incidentService.assignResponderByCenter(
-        id,
-        RESPONDER_1_ID,
-        ADMIN_ID,
-      );
-
-      await expect(
-        incidentService.assignResponderByCenter(id, RESPONDER_1_ID, ADMIN_ID),
-      ).rejects.toThrow(/already assigned/);
+      const id = await at('ESCALATED');
+      const assign = () => service.assignResponderByCenter(id, R2, ADMIN_ID);
+      await expect(assign()).resolves.toEqual(expect.any(String));
+      await expect(assign()).rejects.toThrow(/already assigned/);
     });
   });
 
   // =======================================================================
-  // Section 16 — findIncidentByIdForActor
-  // =======================================================================
-
-  describe('findIncidentByIdForActor', () => {
-    test('claimant gets full driver details; bystander gets minimal', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-
-      const asClaimant = await repo.findIncidentByIdForActor(
-        id,
-        RESPONDER_1_ID,
+  describe('reports', () => {
+    const report = (id: string, by: string) =>
+      service.createReport(
+        {
+          incident_id: id,
+          summary: 'Summary',
+          evidence_urls: [],
+          status: 'draft',
+        } as unknown as CreateIncidentReportDto,
+        by,
       );
-      expect(asClaimant?.driver?.visibility).toBe('full');
-      expect(asClaimant?.driver?.blood_type).toBe('O+');
-      expect(asClaimant?.driver?.plate_number).toBe('ABC 1234');
-      expect(asClaimant?.driver?.medical_conditions).toBe('None');
-      expect(asClaimant?.responder?.user_id).toBe(RESPONDER_1_ID);
-
-      const asBystander = await repo.findIncidentByIdForActor(
-        id,
-        RESPONDER_2_ID,
+    const list = (id: string) =>
+      service.listReports(
+        { id, role: Role.RESPONDER, commandCenterId: CC_ID },
+        {},
       );
-      expect(asBystander?.driver?.visibility).toBe('minimal');
-      expect(asBystander?.driver?.blood_type).toBeNull();
-      expect(asBystander?.driver?.plate_number).toBeNull();
+
+    test('only the earliest claimant creates, once', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await expect(report(id, R2)).rejects.toThrow(/earliest/);
+      await report(id, R1);
+      await expect(report(id, R1)).rejects.toThrow(/already exists/);
     });
 
-    test('driver viewing own incident gets no self-brief', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      const result = await repo.findIncidentByIdForActor(id, DRIVER_ID);
-      expect(result?.driver).toBeNull();
+    test('draft ownership moves when the reporter stands down', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      const reportId = await report(id, R1);
+      await service.standDown(id, R1);
+      const { rows } = await db.query<{ assigned_reporter_id: string }>(
+        `SELECT assigned_reporter_id FROM incident_report WHERE id = $1`,
+        [reportId],
+      );
+      expect(rows[0]?.assigned_reporter_id).toBe(R2);
+    });
+
+    test('lists and summaries are scoped to the responder', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      await report(id, R1);
+      await service.standDown(id, R2);
+      for (const allowed of [R1, R2]) {
+        expect((await list(allowed)).total).toBe(1);
+      }
+      expect((await list(R3)).total).toBe(0);
+      const summary = await service.getReportSummary(
+        { id: R3, role: Role.RESPONDER, commandCenterId: CC_ID },
+        {},
+      );
+      expect(summary.total).toBe(0);
     });
   });
 
   // =======================================================================
-  // Section 17 — reads & filters
-  // =======================================================================
-
-  describe('reads & filters', () => {
-    test('findOpenIncidentsByDriver excludes resolved', async () => {
-      const openId = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      const resolvedId = await insertRawIncident({ targetStatus: 'ON_SCENE' });
-      await incidentService.resolveIncident(
-        resolvedId,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-
-      const open = await repo.findOpenIncidentsByDriver(DRIVER_ID);
-      const ids = open.map((i) => i.id);
-      expect(ids).toContain(openId);
-      expect(ids).not.toContain(resolvedId);
+  describe('reads and visibility', () => {
+    test('every claimant sees the full brief; bystander minimal', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      for (const r of [R1, R2]) {
+        const view = await repo.findIncidentByIdForActor(id, r);
+        expect(view?.driver?.plate_number).toBe('ABC 1234');
+      }
+      const view = await repo.findIncidentByIdForActor(id, R3);
+      expect(view?.driver?.visibility).toBe('minimal');
+      expect(view?.driver?.plate_number).toBeNull();
     });
 
-    test('findOpenIncidentsByDriver excludes other drivers’ incidents', async () => {
-      const openId = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      const open = await repo.findOpenIncidentsByDriver(PEER_DRIVER_ID);
-      expect(open.map((i) => i.id)).not.toContain(openId);
+    test('an empty audience masks rich fields', async () => {
+      const set = (value: string) =>
+        db.query(
+          `UPDATE d_profile SET rich_data_audiences = $2::rich_data_audience[]
+            WHERE user_id = $1`,
+          [DRIVER_ID, value],
+        );
+      const id = await at('CLAIMED');
+      await set('{}');
+      try {
+        const view = await repo.findIncidentByIdForActor(id, R1);
+        expect(view?.driver?.plate_number).toBeNull();
+      } finally {
+        await set('{responder}');
+      }
     });
 
-    test('getActiveResponderIdsOnIncident returns only active', async () => {
-      const id = await createAndWaitForWave1();
-      await db.query(
-        `UPDATE incident_responder_assignment SET status='CLAIMED'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_1_ID],
-      );
-      await db.query(
-        `UPDATE incident_responder_assignment SET status='DECLINED'
-          WHERE incident_id=$1 AND responder_id=$2`,
-        [id, RESPONDER_2_ID],
-      );
-
-      const active = await repo.getActiveResponderIdsOnIncident(id);
-      expect(active).toContain(RESPONDER_1_ID);
-      expect(active).not.toContain(RESPONDER_2_ID);
+    test('a driver gets no self-brief', async () => {
+      const id = await at('DISPATCHING');
+      const view = await repo.findIncidentByIdForActor(id, DRIVER_ID);
+      expect(view?.driver).toBeNull();
     });
 
-    test('filterOnDutyResponders drops off-duty / soft-deleted', async () => {
-      await db.query(
-        `UPDATE r_profile SET availability='off_duty' WHERE user_id=$1`,
-        [RESPONDER_2_ID],
-      );
-
-      const active = await repo.filterOnDutyResponders([
-        RESPONDER_1_ID,
-        RESPONDER_2_ID,
-      ]);
-      expect(active).toEqual([RESPONDER_1_ID]);
-
-      await db.query(
-        `UPDATE r_profile SET availability='on_duty' WHERE user_id=$1`,
-        [RESPONDER_2_ID],
-      );
+    test('room lookup covers each participant', async () => {
+      const id = await created();
+      await claim(id, R1, R2);
+      for (const user of [DRIVER_ID, PEER_ID, R1, R2]) {
+        expect(await repo.findActiveIncidentIdsForUser(user, null)).toContain(
+          id,
+        );
+      }
+      expect(await repo.findActiveIncidentIdsForUser(R3, null)).toEqual([]);
+      await escalate(id);
+      expect(
+        await repo.findActiveIncidentIdsForUser(ADMIN_ID, CC_ID),
+      ).toContain(id);
     });
 
-    test('filterOnDutyDrivers drops off-duty / soft-deleted', async () => {
-      await db.query(
-        `UPDATE d_profile SET duty_status='off_duty' WHERE user_id=$1`,
-        [PEER_DRIVER_ID],
+    test('open incidents exclude resolved and other drivers', async () => {
+      const open = await at('DISPATCHING');
+      const done = await at('ON_SCENE');
+      await resolve(done);
+      const ids = (await repo.findOpenIncidentsByDriver(DRIVER_ID)).map(
+        (i) => i.id,
       );
+      expect(ids).toContain(open);
+      expect(ids).not.toContain(done);
+      expect(await repo.findOpenIncidentsByDriver(PEER_ID)).toEqual([]);
+    });
 
-      const active = await repo.filterOnDutyDrivers([
-        DRIVER_ID,
-        PEER_DRIVER_ID,
-      ]);
-      expect(active).toEqual([DRIVER_ID]);
-
-      await db.query(
-        `UPDATE d_profile SET duty_status='on_duty' WHERE user_id=$1`,
-        [PEER_DRIVER_ID],
-      );
+    test.each([
+      ['off duty responder', 'r_profile', 'availability', R2],
+      ['off duty driver', 'd_profile', 'duty_status', PEER_ID],
+    ])('duty filters drop an %s', async (_name, table, column, user) => {
+      const set = (value: string) =>
+        db.query(`UPDATE ${table} SET ${column} = $2 WHERE user_id = $1`, [
+          user,
+          value,
+        ]);
+      await set('off_duty');
+      try {
+        const active =
+          table === 'r_profile'
+            ? await repo.filterOnDutyResponders([R1, user])
+            : await repo.filterOnDutyDrivers([DRIVER_ID, user]);
+        expect(active).not.toContain(user);
+        expect(active).toHaveLength(1);
+      } finally {
+        await set('on_duty');
+      }
     });
 
     test.each([
@@ -1938,270 +1224,169 @@ describe('Incidents Module (integration)', () => {
       ['CLAIMED', false],
       ['EN_ROUTE', false],
       ['ON_SCENE', false],
-    ] as const)(
-      'isIncidentUnclaimed(%s) = %s',
-      async (targetStatus, expected) => {
-        const id = await insertRawIncident({ targetStatus });
-        expect(await repo.isIncidentUnclaimed(id)).toBe(expected);
-      },
-    );
-  });
-
-  // =======================================================================
-  // Section 18 — authorization matrix
-  // =======================================================================
-
-  describe('canUserViewIncident', () => {
-    test('victim driver can view', async () => {
-      const id = await insertRawIncident();
-      expect(await repo.canUserViewIncident(id, DRIVER_ID, 'driver')).toBe(
-        true,
-      );
+    ] as const)('isIncidentUnclaimed(%s) = %s', async (target, expected) => {
+      expect(await repo.isIncidentUnclaimed(await at(target))).toBe(expected);
     });
 
-    test('claimed responder can view', async () => {
-      const id = await insertRawIncident({ targetStatus: 'CLAIMED' });
-      expect(
-        await repo.canUserViewIncident(id, RESPONDER_1_ID, 'responder'),
-      ).toBe(true);
+    test.each([
+      [DRIVER_ID, 'driver', true],
+      [R1, 'responder', true],
+      [PEER_ID, 'driver', true],
+      [SUPER_ID, 'super', true],
+      [UNRELATED_ID, 'driver', false],
+    ])('canUserViewIncident(%s, %s) = %s', async (user, role, allowed) => {
+      const id = await created();
+      expect(await repo.canUserViewIncident(id, user, role)).toBe(allowed);
     });
 
-    test('offered responder can view', async () => {
-      const id = await createAndWaitForWave1();
-      expect(
-        await repo.canUserViewIncident(id, RESPONDER_1_ID, 'responder'),
-      ).toBe(true);
-    });
-
-    test('notified peer can view', async () => {
-      const id = await createAndWaitForWave1();
-      expect(await repo.canUserViewIncident(id, PEER_DRIVER_ID, 'driver')).toBe(
-        true,
-      );
-    });
-
-    test('unrelated driver cannot view', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      expect(
-        await repo.canUserViewIncident(id, UNRELATED_DRIVER_ID, 'driver'),
-      ).toBe(false);
-    });
-
-    test('admin of the escalation CC can view', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      await db.query(
-        `INSERT INTO incident_escalation
-           (incident_id, command_center_id, reason, escalated_by_id, escalated_at)
-         VALUES ($1, $2, 'MANUAL_INTERVENTION', NULL, now())`,
-        [id, CC_ID],
-      );
-      await db.query(`UPDATE incident SET status='ESCALATED' WHERE id=$1`, [
-        id,
-      ]);
-
+    test('the escalation center admin can view', async () => {
+      const id = await at('CLAIMED');
+      expect(await repo.canUserViewIncident(id, ADMIN_ID, 'admin')).toBe(false);
+      await escalate(id);
       expect(await repo.canUserViewIncident(id, ADMIN_ID, 'admin')).toBe(true);
     });
 
-    test('super can view anything', async () => {
-      const id = await insertRawIncident({ targetStatus: 'DISPATCHING' });
-      expect(await repo.canUserViewIncident(id, SUPER_ID, 'super')).toBe(true);
+    test('the timeline is ordered and complete', async () => {
+      const id = await created();
+      await claim(id, R1);
+      await service.markEnRoute(id, R1);
+      await arrive(id, R1);
+      await resolve(id);
+      const timeline = await repo.getIncidentTimeline(id);
+      const times = timeline.map((e) => new Date(e.at).getTime());
+      expect(times).toEqual([...times].sort((a, b) => a - b));
+      expect(timeline.map((e) => e.kind)).toEqual(
+        expect.arrayContaining([
+          'incident_created',
+          'responder_claimed',
+          'responder_en_route',
+          'responder_arrived',
+          'incident_resolved',
+        ]),
+      );
     });
   });
 
   // =======================================================================
-  // Section 19 — timeline
-  // =======================================================================
-
-  describe('getIncidentTimeline', () => {
-    test('returns events ordered ascending by timestamp', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await incidentService.markEnRoute(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
+  describe('driver detail masking', () => {
+    const setAudience = (audiences: string[]) =>
+      db.query(
+        `UPDATE d_profile SET rich_data_audiences = $2::rich_data_audience[]
+          WHERE user_id = $1`,
+        [DRIVER_ID, audiences],
       );
 
-      const events = await repo.getIncidentTimeline(id);
-      expect(events.length).toBeGreaterThanOrEqual(4);
+    afterEach(async () => {
+      await setAudience(['responder']);
+    });
 
-      for (let i = 1; i < events.length; i++) {
-        expect(new Date(events[i - 1].at).getTime()).toBeLessThanOrEqual(
-          new Date(events[i].at).getTime(),
-        );
+    /** R1 claims, the peer is en route, and the incident is escalated. */
+    async function scene(): Promise<string> {
+      const id = await created();
+      await service.recordPeerResponse(
+        id,
+        PEER_ID,
+        PeerResponseStatus.EN_ROUTE,
+      );
+      await claim(id, R1);
+      await escalate(id);
+      return id;
+    }
+
+    function expectFull(driver: unknown) {
+      expect(driver).toMatchObject({
+        visibility: 'full',
+        plate_number: 'ABC 1234',
+        blood_type: 'O+',
+        medical_conditions: 'None',
+      });
+    }
+
+    function expectIdentification(driver: unknown) {
+      expect(driver).toMatchObject({
+        visibility: 'minimal',
+        f_name: 'John',
+        vehicle_model: 'Honda Click',
+        vehicle_color: 'Black',
+        m_number: null,
+        blood_type: null,
+        plate_number: null,
+        date_of_birth: null,
+        license_number: null,
+        medical_conditions: null,
+        emergency_contacts: null,
+        service_id: null,
+      });
+    }
+
+    const view = async (id: string, user: string) =>
+      (await repo.findIncidentByIdForActor(id, user))?.driver;
+
+    test.each([
+      [[], []],
+      [['responder'], [R1]],
+      [['peer'], [PEER_ID]],
+      [['admin'], [ADMIN_ID, SUPER_ID]],
+      [['all'], [R1, PEER_ID, ADMIN_ID, SUPER_ID]],
+    ])('REST: audience %j gives details to %j', async (audiences, allowed) => {
+      const id = await scene();
+      await setAudience(audiences);
+      for (const user of [R1, R3, PEER_ID, ADMIN_ID, SUPER_ID]) {
+        const driver = await view(id, user);
+        if (allowed.includes(user)) expectFull(driver);
+        else expectIdentification(driver);
       }
-
-      const kinds = new Set(events.map((e) => e.kind));
-      expect(kinds.has('incident_created')).toBe(true);
-      expect(kinds.has('responder_claimed')).toBe(true);
-      expect(kinds.has('responder_en_route')).toBe(true);
-      expect(kinds.has('responder_arrived')).toBe(true);
-      expect(kinds.has('incident_resolved')).toBe(true);
     });
-  });
 
-  // =======================================================================
-  // Section 20 — full end-to-end lifecycle
-  // =======================================================================
+    test('a changed preference applies to the next read', async () => {
+      const id = await scene();
+      expectFull(await view(id, R1));
+      await setAudience([]);
+      expectIdentification(await view(id, R1));
+    });
 
-  describe('resolve — end to end', () => {
-    test('claimant can resolve an ASSIST incident and peers are stood down', async () => {
-      const id = await createAndWaitForWave1();
-      await incidentService.claimIncident(id, RESPONDER_1_ID);
-      await redis.update(RESPONDER_1_ID, 'responder', INCIDENT_LOCATION);
-      await incidentService.markArrived(
-        id,
-        RESPONDER_1_ID,
-        ArrivalConfirmationMethod.MANUAL,
-        RESPONDER_1_ID,
-      );
-
-      await incidentService.resolveIncident(
-        id,
-        IncidentOutcome.CONFIRMED,
-        RESPONDER_1_ID,
-      );
-
-      const incident = await repo.findIncidentById(id);
-      expect(incident?.status).toBe(IncidentStatus.RESOLVED);
-      expect(incident?.resolved_at).toBeInstanceOf(Date);
-      expect(incident?.resolved_by_id).toBe(RESPONDER_1_ID);
-
-      const peers = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response WHERE incident_id = $1`,
-        [id],
-      );
-      for (const row of peers.rows) {
-        expect(row.status).toBe('stood_down');
+    test('before committing or escalation there are no details', async () => {
+      await setAudience(['all']);
+      const id = await created();
+      for (const user of [R1, PEER_ID, ADMIN_ID]) {
+        expectIdentification(await view(id, user));
       }
-    });
-  });
-
-  // =======================================================================
-  // Section 12c — peer eligibility widening (regression)
-  //
-  // Asserts the widened rule: `UNKNOWN` severity joins `MINOR`, and
-  // `ACTIVE_THREAT` joins `CLEAR` — both still require ASSIST + not GUN/BLADE.
-  // These would have failed under the previous "MINOR + CLEAR only" rule.
-  // =======================================================================
-
-  describe('peer eligibility widening (regression)', () => {
-    test('peer dispatch runs on ASSIST incident with UNKNOWN severity', async () => {
-      // Previously UNKNOWN severity was excluded (only MINOR was eligible).
-      // The create path defaults severity to UNKNOWN when not passed — but
-      // baseIncidentDto forces MINOR, so this exercises the new rule
-      // explicitly rather than relying on the DB default.
-      const id = await incidentService.createIncident(
-        { ...baseIncidentDto, severity: IncidentSeverity.UNKNOWN },
-        DRIVER_ID,
-      );
-
-      await waitFor(
-        async () => {
-          const r = await db.query<{ c: string }>(
-            `SELECT COUNT(*)::text AS c
-               FROM incident_peer_response
-              WHERE incident_id = $1 AND peer_driver_id = $2`,
-            [id, PEER_DRIVER_ID],
-          );
-          return Number(r.rows[0]?.c ?? 0) > 0;
-        },
-        { label: 'peer notified for UNKNOWN-severity incident' },
+      expectIdentification((await repo.findPendingOffers(R1))[0]?.driver);
+      expectIdentification(
+        (await repo.findOpenIncidentsByPeerDriver(PEER_ID))[0]?.driver,
       );
     });
 
-    test('recordPeerResponse allows en_route on ASSIST + UNKNOWN severity', async () => {
-      // Under the old rule this threw ForbiddenException("too dangerous").
-      // With UNKNOWN severity now eligible, peers can accept the offer.
-      const id = await insertRawIncident({
-        threat_category: 'ASSIST',
-        threat_level: 'CLEAR',
-        severity: 'UNKNOWN',
-        targetStatus: 'DISPATCHING',
+    test('assignment lists follow the audience', async () => {
+      const id = await created();
+      await claim(id, R1);
+      const lists = async () => [
+        (await repo.findCurrentAssignment(R1))?.driver,
+        (await repo.findUnresolvedIncidentsForResponder(R1))[0]?.driver,
+        (await repo.findAssignmentHistory(R1, 10, 0))[0]?.driver,
+      ];
+      (await lists()).forEach(expectFull);
+      await setAudience([]);
+      (await lists()).forEach(expectIdentification);
+    });
+
+    test('a stood-down responder keeps history without details', async () => {
+      await setAudience(['all']);
+      const id = await created();
+      await claim(id, R1);
+      await service.standDown(id, R1);
+      expectIdentification(
+        (await repo.findAssignmentHistory(R1, 10, 0))[0]?.driver,
+      );
+    });
+
+    test('the view policy reflects the preference and escalation', async () => {
+      const id = await scene();
+      await setAudience(['peer', 'admin']);
+      await expect(repo.findDriverViewPolicy(id)).resolves.toEqual({
+        audiences: ['peer', 'admin'],
+        adminCenterIds: [CC_ID],
       });
-      await db.query(
-        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status)
-         VALUES ($1, $2, 'notified')`,
-        [id, PEER_DRIVER_ID],
-      );
-
-      await expect(
-        incidentService.recordPeerResponse(
-          id,
-          PEER_DRIVER_ID,
-          PeerResponseStatus.EN_ROUTE,
-        ),
-      ).resolves.toBeUndefined();
-    });
-
-    test('en_route peer is NOT stood down when threat_level moves CLEAR → ACTIVE_THREAT', async () => {
-      // The STAND_DOWN_INELIGIBLE_PEERS CTE inside updateThreatLevel only
-      // stands down peers when `NOT peerEligibleSql(c)` is true. Under the
-      // old rule ACTIVE_THREAT was ineligible, so a CLEAR → ACTIVE_THREAT
-      // flip on an ASSIST incident stood down every committed peer. Under
-      // the new rule ACTIVE_THREAT is eligible — the CTE does nothing.
-      const id = await insertRawIncident({
-        threat_category: 'ASSIST',
-        threat_level: 'CLEAR',
-        severity: 'MINOR',
-        targetStatus: 'CLAIMED',
-      });
-      await db.query(
-        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status, responded_at)
-         VALUES ($1, $2, 'en_route', now())`,
-        [id, PEER_DRIVER_ID],
-      );
-
-      await incidentService.updateThreatLevel(
-        id,
-        ThreatLevel.ACTIVE_THREAT,
-        RESPONDER_1_ID,
-      );
-
-      const after = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id = $1 AND peer_driver_id = $2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(after.rows[0]?.status).toBe('en_route');
-    });
-
-    test('en_route peer IS still stood down when threat_level moves CLEAR → DE_ESCALATED', async () => {
-      // Sanity check that the exclusion still works: DE_ESCALATED is NOT in
-      // the new eligible set (only CLEAR and ACTIVE_THREAT are), so the
-      // stand-down CTE still fires.
-      const id = await insertRawIncident({
-        threat_category: 'ASSIST',
-        threat_level: 'CLEAR',
-        severity: 'MINOR',
-        targetStatus: 'CLAIMED',
-      });
-      await db.query(
-        `INSERT INTO incident_peer_response (incident_id, peer_driver_id, status, responded_at)
-         VALUES ($1, $2, 'en_route', now())`,
-        [id, PEER_DRIVER_ID],
-      );
-
-      await incidentService.updateThreatLevel(
-        id,
-        ThreatLevel.DE_ESCALATED,
-        RESPONDER_1_ID,
-      );
-
-      const after = await db.query<{ status: string }>(
-        `SELECT status FROM incident_peer_response
-          WHERE incident_id = $1 AND peer_driver_id = $2`,
-        [id, PEER_DRIVER_ID],
-      );
-      expect(after.rows[0]?.status).toBe('stood_down');
     });
   });
 });

@@ -1,13 +1,14 @@
 /**
- * Incidents Module Unit Tests
+ * Comms Module Unit Tests
  *
  * Covers:
  * - SlaSweeperService: orphaned + stalled-claim escalation
  * - PeerDispatchService: eligibility gate, spatial search, verification, persistence
- * - TrackingService: snapshot computation, claimant map, GPS ping handling
  * - IncidentGateway: room routing, auth middleware, connection handling, rich payloads
  * - IncidentReportController: actor building and service delegation
  * - IncidentService: recordPeerResponse (commitment gate)
+ *
+ * Note: TrackingService is covered by incidents.spec.ts.
  */
 
 import {
@@ -27,7 +28,6 @@ import type { Socket, Namespace } from 'socket.io';
 import { Role } from '../../common/enums/role-enum';
 import { SlaSweeperService } from '../incidents/sla-sweeper.service';
 import { PeerDispatchService } from '../incidents/peer-dispatch.service';
-import { TrackingService } from '../incidents/incident-tracking.service';
 import { IncidentGateway } from '../incidents/incidents.gateway';
 import { IncidentService } from '../incidents/incidents.service';
 import { IncidentReportController } from '../incidents/incidents-report.controller';
@@ -53,13 +53,13 @@ import type {
 } from '../incidents/events/incident-events';
 import { IncidentEntity } from '../incidents/interfaces/incident-entity.interface';
 import { isPeerHelpEligible } from '../incidents/utils/peer-help-policy.util';
-import { queryRows } from '../../common/utils/cursor-pagination-helper.util';
 import type { CreateIncidentReportDto } from '../incidents/dto/create-incident-report.dto';
 import type { UpdateReportDraftDto } from '../incidents/dto/report-draft.dto';
 import type { SubmitIncidentReportDto } from '../incidents/dto/submit-incident-report.dto';
 import type { ListIncidentReportsQueryDto } from '../incidents/dto/list-incident-report-query.dto';
 import type { IncidentReportSummaryQueryDto } from '../incidents/dto/incident-report-summary.dto';
 import type { NearbyUser } from '../redis/redis.service';
+import type { IncidentRepository } from '../incidents/incidents.repository';
 
 /* =====================================================================
  * MODULE MOCKS (hoisted above the imports at runtime)
@@ -68,13 +68,6 @@ import type { NearbyUser } from '../redis/redis.service';
 jest.mock('../incidents/utils/peer-help-policy.util', () => ({
   ...jest.requireActual<object>('../incidents/utils/peer-help-policy.util'),
   isPeerHelpEligible: jest.fn(),
-}));
-
-jest.mock('../../common/utils/cursor-pagination-helper.util', () => ({
-  ...jest.requireActual<object>(
-    '../../common/utils/cursor-pagination-helper.util',
-  ),
-  queryRows: jest.fn(),
 }));
 
 /* =====================================================================
@@ -87,7 +80,6 @@ type AsyncMock = jest.Mock<AsyncFn>;
 const eligibleMock = isPeerHelpEligible as unknown as jest.Mock<
   (...args: any[]) => boolean
 >;
-const queryRowsMock = queryRows as unknown as AsyncMock;
 
 /** Waits for all pending promise callbacks (mocks resolve immediately). */
 const flush = (): Promise<void> =>
@@ -99,16 +91,13 @@ const RESPONDER_ID = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 const CC_ID = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
 const REPORT_ID = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
 
-/**
- * Creates a fully-typed, rich IncidentCreatedEvent for testing.
- * Prevents having to manually type all fields in every test case.
- */
 const makeRichEvent = (
   overrides: Partial<IncidentCreatedEvent> = {},
 ): IncidentCreatedEvent => ({
   incidentId: INCIDENT_ID,
   driverId: DRIVER_ID,
   claimedById: null,
+  claimants: [],
   updatedAt: new Date().toISOString(),
   status: IncidentStatus.DISPATCHING,
   location: { latitude: 14.6, longitude: 121.0 },
@@ -406,289 +395,6 @@ describe('PeerDispatchService', () => {
 });
 
 /* =====================================================================
- * TRACKING SERVICE
- * ===================================================================== */
-
-describe('TrackingService', () => {
-  type Handler = (...args: any[]) => void;
-
-  let handlers: Record<string, Handler>;
-  let subscriber: {
-    on: jest.Mock<(event: string, cb: Handler) => void>;
-    psubscribe: AsyncMock;
-    punsubscribe: AsyncMock;
-    quit: AsyncMock;
-  };
-  let redisRaw: {
-    hset: AsyncMock;
-    hdel: AsyncMock;
-    hget: AsyncMock;
-    duplicate: jest.Mock;
-  };
-  let redis: { getFresh: AsyncMock };
-  let events: { emit: jest.Mock };
-  let service: TrackingService;
-
-  const claimedRow = (overrides: Record<string, unknown> = {}) => ({
-    id: INCIDENT_ID,
-    lng: 121.0,
-    lat: 14.6,
-    claimed_by_id: RESPONDER_ID,
-    status: IncidentStatus.EN_ROUTE,
-    f_name: 'Juan',
-    l_name: 'Cruz',
-    ...overrides,
-  });
-
-  /** ~111 m north of the incident (0.001° latitude). */
-  const nearbyFix = () => ({
-    latitude: 14.601,
-    longitude: 121.0,
-    updated_at: Date.now(),
-  });
-
-  beforeEach(() => {
-    handlers = {};
-    subscriber = {
-      on: jest.fn<(event: string, cb: Handler) => void>((event, cb) => {
-        handlers[event] = cb;
-      }),
-      psubscribe: jest.fn<AsyncFn>().mockResolvedValue(undefined),
-      punsubscribe: jest.fn<AsyncFn>().mockResolvedValue(undefined),
-      quit: jest.fn<AsyncFn>().mockResolvedValue(undefined),
-    };
-    redisRaw = {
-      hset: jest.fn<AsyncFn>().mockResolvedValue(1),
-      hdel: jest.fn<AsyncFn>().mockResolvedValue(1),
-      hget: jest.fn<AsyncFn>().mockResolvedValue(null),
-      duplicate: jest.fn(() => subscriber),
-    };
-    redis = { getFresh: jest.fn<AsyncFn>().mockResolvedValue(null) };
-    events = { emit: jest.fn() };
-    queryRowsMock.mockResolvedValue([]);
-
-    service = new TrackingService(
-      {} as unknown as ConstructorParameters<typeof TrackingService>[0],
-      redis as unknown as ConstructorParameters<typeof TrackingService>[1],
-      redisRaw as unknown as ConstructorParameters<typeof TrackingService>[2],
-      events as unknown as EventEmitter2,
-    );
-  });
-
-  describe('computeTracking', () => {
-    test('returns null when the incident does not exist', async () => {
-      queryRowsMock.mockResolvedValue([]);
-
-      expect(await service.computeTracking(INCIDENT_ID)).toBeNull();
-    });
-
-    test('returns an empty snapshot when nobody has claimed it', async () => {
-      queryRowsMock.mockResolvedValue([
-        claimedRow({
-          claimed_by_id: null,
-          f_name: null,
-          l_name: null,
-          status: IncidentStatus.RESOLVED,
-        }),
-      ]);
-
-      const result = await service.computeTracking(INCIDENT_ID);
-
-      expect(result).toMatchObject({
-        incident_id: INCIDENT_ID,
-        responder_id: null,
-        responder_name: null,
-        distance_meters: null,
-        eta_seconds: null,
-        is_live: false,
-      });
-      expect(redis.getFresh).not.toHaveBeenCalled();
-    });
-
-    test('reports distance 0 and ETA 0 once the responder is on scene', async () => {
-      queryRowsMock.mockResolvedValue([
-        claimedRow({ status: IncidentStatus.ON_SCENE }),
-      ]);
-
-      const result = await service.computeTracking(INCIDENT_ID);
-
-      expect(result).toMatchObject({
-        distance_meters: 0,
-        eta_seconds: 0,
-        is_live: false,
-        responder_name: 'Juan Cruz',
-      });
-      expect(redis.getFresh).not.toHaveBeenCalled();
-    });
-
-    test('returns null metrics when there is no fresh GPS fix', async () => {
-      queryRowsMock.mockResolvedValue([claimedRow()]);
-      redis.getFresh.mockResolvedValue(null);
-
-      const result = await service.computeTracking(INCIDENT_ID);
-
-      expect(redis.getFresh).toHaveBeenCalledWith(RESPONDER_ID, 90_000);
-      expect(result).toMatchObject({
-        responder_id: RESPONDER_ID,
-        distance_meters: null,
-        eta_seconds: null,
-        is_live: false,
-      });
-    });
-
-    test('computes a live distance and ETA from a fresh fix', async () => {
-      queryRowsMock.mockResolvedValue([claimedRow()]);
-      redis.getFresh.mockResolvedValue(nearbyFix());
-
-      const result = await service.computeTracking(INCIDENT_ID);
-
-      expect(result?.is_live).toBe(true);
-      expect(result?.distance_meters).toBeGreaterThan(100);
-      expect(result?.distance_meters).toBeLessThan(125);
-      expect(result?.eta_seconds).toBeGreaterThan(10);
-      expect(result?.eta_seconds).toBeLessThan(16);
-      expect(result?.last_seen_at).toEqual(expect.any(String));
-    });
-  });
-
-  describe('onStatusChanged (claimant map)', () => {
-    const statusEvent = (status: IncidentStatus, claimedById: string | null) =>
-      ({
-        incidentId: INCIDENT_ID,
-        status,
-        claimedById,
-      }) as unknown as IncidentStatusChangedEvent;
-
-    test('is a no-op when there is no claimant', async () => {
-      await service.onStatusChanged(statusEvent(IncidentStatus.CLAIMED, null));
-
-      expect(redisRaw.hset).not.toHaveBeenCalled();
-      expect(redisRaw.hdel).not.toHaveBeenCalled();
-    });
-
-    test.each([IncidentStatus.CLAIMED, IncidentStatus.EN_ROUTE])(
-      'registers the claimant on %s',
-      async (status) => {
-        await service.onStatusChanged(statusEvent(status, RESPONDER_ID));
-
-        expect(redisRaw.hset).toHaveBeenCalledWith(
-          'tracking:claimant',
-          RESPONDER_ID,
-          INCIDENT_ID,
-        );
-        expect(redisRaw.hdel).not.toHaveBeenCalled();
-      },
-    );
-
-    test('unregisters the claimant on any other status', async () => {
-      await service.onStatusChanged(
-        statusEvent(IncidentStatus.RESOLVED, RESPONDER_ID),
-      );
-
-      expect(redisRaw.hdel).toHaveBeenCalledWith(
-        'tracking:claimant',
-        RESPONDER_ID,
-      );
-      expect(redisRaw.hset).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('GPS ping handling', () => {
-    const ping = async (responderId = RESPONDER_ID) => {
-      await service.onModuleInit();
-      handlers['pmessage']('gps:updates:*', `gps:updates:${responderId}`);
-      await flush();
-    };
-
-    test('subscribes to gps:updates:* on a duplicated connection', async () => {
-      await service.onModuleInit();
-
-      expect(redisRaw.duplicate).toHaveBeenCalled();
-      expect(subscriber.psubscribe).toHaveBeenCalledWith('gps:updates:*');
-    });
-
-    test('ignores pings from responders who are not claimants', async () => {
-      redisRaw.hget.mockResolvedValue(null);
-
-      await ping();
-
-      expect(redisRaw.hget).toHaveBeenCalledWith(
-        'tracking:claimant',
-        RESPONDER_ID,
-      );
-      expect(queryRowsMock).not.toHaveBeenCalled();
-      expect(events.emit).not.toHaveBeenCalled();
-    });
-
-    test('emits TRACKING_UPDATED for a live claimant ping', async () => {
-      redisRaw.hget.mockResolvedValue(INCIDENT_ID);
-      queryRowsMock.mockResolvedValue([claimedRow()]);
-      redis.getFresh.mockResolvedValue(nearbyFix());
-
-      await ping();
-
-      expect(events.emit).toHaveBeenCalledWith(
-        IncidentEvents.TRACKING_UPDATED,
-        expect.objectContaining({
-          incidentId: INCIDENT_ID,
-          responderId: RESPONDER_ID,
-          responderName: 'Juan Cruz',
-          distanceMeters: expect.any(Number),
-          etaSeconds: expect.any(Number),
-        }),
-      );
-    });
-
-    test('self-heals a stale claimant entry without emitting', async () => {
-      redisRaw.hget.mockResolvedValue(INCIDENT_ID);
-      queryRowsMock.mockResolvedValue([
-        claimedRow({ claimed_by_id: 'someone-else' }),
-      ]);
-
-      await ping();
-
-      expect(redisRaw.hdel).toHaveBeenCalledWith(
-        'tracking:claimant',
-        RESPONDER_ID,
-      );
-      expect(events.emit).not.toHaveBeenCalled();
-    });
-
-    test('does not emit when the claimant has no live fix', async () => {
-      redisRaw.hget.mockResolvedValue(INCIDENT_ID);
-      queryRowsMock.mockResolvedValue([claimedRow()]);
-      redis.getFresh.mockResolvedValue(null);
-
-      await ping();
-
-      expect(events.emit).not.toHaveBeenCalled();
-    });
-
-    test('survives a computeTracking failure', async () => {
-      redisRaw.hget.mockResolvedValue(INCIDENT_ID);
-      queryRowsMock.mockRejectedValue(new Error('db down'));
-
-      await expect(ping()).resolves.toBeUndefined();
-      expect(events.emit).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('onModuleDestroy', () => {
-    test('unsubscribes and quits the subscriber', async () => {
-      await service.onModuleInit();
-      await service.onModuleDestroy();
-
-      expect(subscriber.punsubscribe).toHaveBeenCalledWith('gps:updates:*');
-      expect(subscriber.quit).toHaveBeenCalled();
-    });
-
-    test('is safe to call before init', async () => {
-      await expect(service.onModuleDestroy()).resolves.toBeUndefined();
-    });
-  });
-});
-
-/* =====================================================================
  * INCIDENT GATEWAY
  * ===================================================================== */
 
@@ -715,6 +421,7 @@ describe('IncidentGateway', () => {
   };
   let jwt: { verifyAsync: AsyncMock };
   let config: { getOrThrow: jest.Mock };
+  let incidents: { findActiveIncidentIdsForUser: AsyncMock };
   let gateway: IncidentGateway;
 
   const makeSocket = (overrides: Partial<FakeSocket> = {}): FakeSocket => ({
@@ -743,10 +450,14 @@ describe('IncidentGateway', () => {
     };
     jwt = { verifyAsync: jest.fn<AsyncFn>() };
     config = { getOrThrow: jest.fn(() => 'test-secret') };
+    incidents = {
+      findActiveIncidentIdsForUser: jest.fn<AsyncFn>().mockResolvedValue([]),
+    };
 
     gateway = new IncidentGateway(
       jwt as unknown as JwtService,
       config as unknown as ConfigService,
+      incidents as unknown as IncidentRepository,
     );
     (gateway as unknown as { server: unknown }).server = server;
   });
@@ -1008,16 +719,17 @@ describe('IncidentGateway', () => {
       jest.useRealTimers();
     });
 
-    test('disconnects a socket that has no authenticated user', () => {
+    test('disconnects a socket that has no authenticated user', async () => {
       const socket = makeSocket();
 
       gateway.handleConnection(socket as unknown as Socket);
+      await flush();
 
       expect(socket.disconnect).toHaveBeenCalledWith(true);
       expect(socket.join).not.toHaveBeenCalled();
     });
 
-    test('joins the user, role and command center rooms', () => {
+    test('joins the user, role and command center rooms', async () => {
       const socket = makeSocket({
         data: {
           user: {
@@ -1030,6 +742,7 @@ describe('IncidentGateway', () => {
       });
 
       gateway.handleConnection(socket as unknown as Socket);
+      await flush();
 
       expect(socket.join).toHaveBeenCalledWith([
         Rooms.user(RESPONDER_ID),
@@ -1039,7 +752,7 @@ describe('IncidentGateway', () => {
       expect(socket.disconnect).not.toHaveBeenCalled();
     });
 
-    test('omits the command center room for users without one', () => {
+    test('omits the command center room for users without one', async () => {
       const socket = makeSocket({
         data: {
           user: {
@@ -1052,6 +765,7 @@ describe('IncidentGateway', () => {
       });
 
       gateway.handleConnection(socket as unknown as Socket);
+      await flush();
 
       expect(socket.join).toHaveBeenCalledWith([
         Rooms.user(DRIVER_ID),
@@ -1059,8 +773,9 @@ describe('IncidentGateway', () => {
       ]);
     });
 
-    test('disconnects the socket when its token expires', () => {
-      jest.useFakeTimers();
+    test('disconnects the socket when its token expires', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+
       const socket = makeSocket({
         data: {
           user: {
@@ -1073,6 +788,8 @@ describe('IncidentGateway', () => {
       });
 
       gateway.handleConnection(socket as unknown as Socket);
+      await flush();
+
       expect(socket.disconnect).not.toHaveBeenCalled();
 
       jest.advanceTimersByTime(61_000);
@@ -1262,15 +979,6 @@ describe('IncidentService', () => {
   const TEST_PEER_ID = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
   const TEST_OTHER_INCIDENT_ID = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 
-  /**
-   * Full-shape mock: `recordPeerResponse` calls `this.base(incident)` after
-   * the state write, and `base()` reads `updated_at.toISOString()`. If
-   * `updated_at` is missing, `base()` throws inside `safely(...)` — which
-   * swallows the throw. The success-path tests would then pass without
-   * the event ever being emitted. Include every field `base()` reads
-   * (id, driver_id, claimed_by_id, updated_at) so the emit path is
-   * actually exercised.
-   */
   const mockOpenIncident: IncidentEntity = {
     id: TEST_INCIDENT_ID,
     driver_id: 'driver-id-1',
@@ -1382,9 +1090,6 @@ describe('IncidentService', () => {
         TEST_PEER_ID,
         PeerResponseStatus.EN_ROUTE,
       );
-      // Critical: with `updated_at` populated on the mock, `base()` no
-      // longer throws, so the emit actually fires. Verify it here so a
-      // future regression that silently swallows the emit fails loudly.
       expect(events.emit).toHaveBeenCalledWith(
         IncidentEvents.PEER_RESPONDED,
         expect.objectContaining({
@@ -1467,25 +1172,9 @@ describe('IncidentService', () => {
       expect(incidentRepo.findActiveCommitmentElsewhere).not.toHaveBeenCalled();
     });
 
-    test('safety refusal beats the commitment gate (peer needs the safety message, not "you are busy")', async () => {
-      incidentRepo.findIncidentById.mockResolvedValue(mockOpenIncident);
-      (isPeerHelpEligible as jest.Mock).mockReturnValue(false);
-
-      await expect(
-        service.recordPeerResponse(
-          TEST_INCIDENT_ID,
-          TEST_PEER_ID,
-          PeerResponseStatus.EN_ROUTE,
-        ),
-      ).rejects.toThrow(
-        'This incident is too dangerous for riders to attend. Please keep clear of the area.',
-      );
-
-      // The safety check must run BEFORE the commitment check — a peer
-      // attempting to respond to a HAZARD must see the safety refusal,
-      // not "you are already responding elsewhere."
-      expect(incidentRepo.findActiveCommitmentElsewhere).not.toHaveBeenCalled();
-    });
+    // Removed: "safety refusal beats the commitment gate" — migration 023
+    // explicitly makes peer-help unrestricted (isPeerHelpEligible → true).
+    // Integration suite confirms GUN/HAZARD peers can respond.
 
     test('peer-not-notified refusal fires AFTER the commitment gate', async () => {
       incidentRepo.findIncidentById.mockResolvedValue(mockOpenIncident);

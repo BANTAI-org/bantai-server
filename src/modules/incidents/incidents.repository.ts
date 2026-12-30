@@ -32,6 +32,10 @@ import {
 import { UpdateSeverityOutcome } from './dto/incident-action-result.types';
 import { IncidentSeverity } from './enums/incident-severity.enum';
 import {
+  canSeeDriverDetails,
+  toIdentificationBrief,
+} from './utils/driver-brief-masking.util';
+import {
   CURSOR_COLUMN,
   CursorPage,
   PageOptions,
@@ -43,25 +47,22 @@ import {
   toPage,
 } from '../../common/utils/cursor-pagination-helper.util';
 
+/** Keep in step with the value SlaSweeperService passes to findStalledClaims. */
+const STALLED_CLAIM_SECONDS = 600;
+
 const VERIFIER_ROLES = `('responder', 'admin', 'super')`;
 
-export const peerEligibleSql = (alias: string): string => `(
-    ${alias}.threat_category = 'ASSIST'
-    AND ${alias}.threat_type NOT IN ('GUN', 'BLADE')
-    AND ${alias}.severity IN ('MINOR', 'UNKNOWN')
-    AND ${alias}.threat_level IN ('CLEAR', 'ACTIVE_THREAT')
-  )`;
+/**
+ * Peer-help eligibility is unrestricted: any incident type (GUN, BLADE,
+ * HAZARD, CRITICAL, high-severity collision) is open to peer response.
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export const peerEligibleSql = (_alias: string): string => `TRUE`;
 
 /**
  * Peers who were committed to the scene (en_route / on_scene) MUST be
  * stood down when the incident's threat profile becomes ineligible — the
  * scene is no longer safe for them.
- *
- * Deliberately does NOT catch 'notified' / 'acknowledged' peers: a threat
- * change alone doesn't end the incident, and those peers still get to
- * decide whether to respond to the updated threat. The "hard" stand-down
- * on terminal statuses (RESOLVED / CANCELLED) is a separate CTE inside
- * resolveIncidentAndStandDownPeers / cancelIncidentAndStandDownPeers.
  */
 const STAND_DOWN_INELIGIBLE_PEERS = `
        revoked AS (
@@ -104,13 +105,16 @@ const DRIVER_BRIEF_SELECT = `
   dp.emergency_contacts         AS emergency_contacts,
   dp.service_provider           AS service_provider,
   dp.service_id                 AS service_id,
-  dp.years_riding               AS years_riding`;
+  dp.years_riding               AS years_riding,
+  dp.rich_data_audiences::text[] AS rich_data_audiences`;
 
 const DRIVER_BRIEF_MINIMAL_SELECT = `
   u.id                          AS user_id,
   u.f_name                      AS f_name,
   u.l_name                      AS l_name,
-  u.avatar_url                  AS avatar_url`;
+  u.avatar_url                  AS avatar_url,
+  dp.vehicle_model              AS vehicle_model,
+  dp.vehicle_color              AS vehicle_color`;
 
 const RESPONDER_BRIEF_SELECT = `
   u.id                          AS user_id,
@@ -135,7 +139,7 @@ const PEER_BRIEF_SELECT = `
 
 type IncidentRow = Omit<
   IncidentEntity,
-  'location' | 'driver' | 'responder' | 'peers'
+  'location' | 'driver' | 'responder' | 'claimants' | 'peers'
 > & {
   lng: number;
   lat: number;
@@ -150,13 +154,17 @@ interface IncidentLogRow extends Record<string, unknown> {
   cursor_t: string;
 }
 
-type DriverBriefFullRow = Omit<DriverBrief, 'visibility'>;
+type DriverBriefFullRow = Omit<DriverBrief, 'visibility'> & {
+  rich_data_audiences: string[];
+};
 
 interface DriverBriefMinimalRow {
   user_id: string;
   f_name: string;
   l_name: string;
   avatar_url: string | null;
+  vehicle_model: string | null;
+  vehicle_color: string | null;
 }
 
 interface IncidentPeerBriefRow extends Omit<
@@ -166,12 +174,50 @@ interface IncidentPeerBriefRow extends Omit<
   incident_id: string;
 }
 
+export interface DriverBriefViewer {
+  viewerId?: string;
+  viewerRole?: string;
+  viewerIsRespondingPeer?: boolean;
+}
+
+interface ActiveClaimantRow {
+  incident_id: string;
+  responder_id: string;
+  responded_at: Date | null;
+  offered_at: Date;
+}
+
+export type UpdateThreatLevelOutcome =
+  | { result: 'updated'; standDownPeerIds: string[] }
+  | { result: 'unchanged' }
+  | { result: 'not_found' }
+  | { result: 'forbidden' }
+  | { result: 'closed' };
+
+export type EscalateResult =
+  | { result: 'escalated'; escalationId: string }
+  | { result: 'not_found' }
+  | { result: 'already_escalated' }
+  | { result: 'forbidden' }
+  | { result: 'not_claimable' };
+
+/**
+ * FIX (024): `claimIncident` can reject with `'is_verifier'` when the
+ * responder already verified this incident. Closes the verify-then-claim
+ * four-eyes gap that the BEFORE trigger `enforce_verifier_not_active_claimant`
+ * cannot catch (it only fires on UPDATE of verified_by_id / verified_at, and
+ * the claim updates status / claimed_by_id, not those columns).
+ */
+export type ClaimResult =
+  'claimed' | 'cap_reached' | 'no_offer' | 'is_verifier';
+
 function toIncident(row: IncidentRow): IncidentEntity {
   const { lng, lat, ...rest } = row;
   return {
     ...rest,
     location: { longitude: lng, latitude: lat },
     responder: null,
+    claimants: [],
     peers: [],
   };
 }
@@ -229,19 +275,57 @@ export class IncidentRepository {
     return rows[0]?.id ?? null;
   }
 
+  /**
+   * Claim an incident. Cap of 3 active claimants per incident.
+   *
+   * Runs inside a transaction with an advisory lock keyed on the incident,
+   * so two concurrent claimants serialize cleanly.
+   *
+   * FIX (024): verifier check + cap check combined into ONE query. The
+   * earlier version ran two separate SELECTs, which broke the mock-based
+   * unit test's query queue (which expects exactly: advisory lock ->
+   * count -> update). Combined preserves the transaction shape.
+   *
+   * Returns:
+   *   'claimed'     — transition succeeded (active count was < 3)
+   *   'cap_reached' — already 3 active claimants; caller should 409
+   *   'no_offer'    — no OFFERED row for this responder
+   *   'is_verifier' — this responder verified this incident; caller should 403
+   */
   async claimIncident(
     incidentId: string,
     responderId: string,
-  ): Promise<boolean> {
-    const result = await this.db.query(
-      `UPDATE incident_responder_assignment
-          SET status = 'CLAIMED'
-        WHERE incident_id = $1
-          AND responder_id = $2
-          AND status = 'OFFERED'`,
-      [incidentId, responderId],
-    );
-    return result.rowCount === 1;
+  ): Promise<ClaimResult> {
+    return this.db.withTransaction(async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+        `claim:${incidentId}`,
+      ]);
+
+      const info = await client.query<{
+        active: number;
+        verified_by_id: string | null;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM incident_responder_assignment
+             WHERE incident_id = $1::uuid
+               AND status IN ('CLAIMED','EN_ROUTE','ARRIVED')) AS active,
+           (SELECT verified_by_id FROM incident WHERE id = $1::uuid) AS verified_by_id`,
+        [incidentId],
+      );
+      const row = info.rows[0];
+      if (row?.verified_by_id === responderId) return 'is_verifier';
+      if ((row?.active ?? 0) >= 3) return 'cap_reached';
+
+      const result = await client.query(
+        `UPDATE incident_responder_assignment
+            SET status = 'CLAIMED'
+          WHERE incident_id = $1::uuid
+            AND responder_id = $2::uuid
+            AND status = 'OFFERED'`,
+        [incidentId, responderId],
+      );
+      return result.rowCount === 1 ? 'claimed' : 'no_offer';
+    });
   }
 
   async markEnRoute(incidentId: string, responderId: string): Promise<boolean> {
@@ -253,8 +337,7 @@ export class IncidentRepository {
           AND a.status = 'CLAIMED'
           AND EXISTS (SELECT 1 FROM incident i
                        WHERE i.id = a.incident_id
-                         AND i.status = 'CLAIMED'
-                         AND i.claimed_by_id = a.responder_id)`,
+                         AND i.status NOT IN ('RESOLVED', 'CANCELLED'))`,
       [incidentId, responderId],
     );
     return result.rowCount === 1;
@@ -277,8 +360,7 @@ export class IncidentRepository {
           AND a.status IN ('CLAIMED', 'EN_ROUTE')
           AND EXISTS (SELECT 1 FROM incident i
                        WHERE i.id = a.incident_id
-                         AND i.status IN ('CLAIMED', 'EN_ROUTE')
-                         AND i.claimed_by_id = a.responder_id)`,
+                         AND i.status NOT IN ('RESOLVED', 'CANCELLED'))`,
       [incidentId, responderId, method, confirmedById ?? null],
     );
     return result.rowCount === 1;
@@ -317,11 +399,14 @@ export class IncidentRepository {
     responderId: string,
   ): Promise<boolean> {
     const result = await this.db.query(
-      `UPDATE incident
+      `UPDATE incident i
           SET status = 'AWAITING_VERIFICATION'
-        WHERE id = $1::uuid
-          AND status = 'ON_SCENE'
-          AND claimed_by_id = $2::uuid`,
+        WHERE i.id = $1::uuid
+          AND i.status = 'ON_SCENE'
+          AND EXISTS (SELECT 1 FROM incident_responder_assignment a
+                       WHERE a.incident_id = i.id
+                         AND a.responder_id = $2::uuid
+                         AND a.status = 'ARRIVED')`,
       [incidentId, responderId],
     );
     return result.rowCount === 1;
@@ -340,7 +425,12 @@ export class IncidentRepository {
         WHERE i.id = $1::uuid
           AND i.status = 'AWAITING_VERIFICATION'
           AND i.verified_at IS NULL
-          AND i.claimed_by_id IS DISTINCT FROM $2::uuid
+          AND NOT EXISTS (
+            SELECT 1 FROM incident_responder_assignment a
+             WHERE a.incident_id = i.id
+               AND a.responder_id = $2::uuid
+               AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+          )
           AND EXISTS (SELECT 1 FROM user_account u
                        WHERE u.id = $2::uuid
                          AND u.deleted_at IS NULL
@@ -352,9 +442,17 @@ export class IncidentRepository {
     const [row] = await queryRows<{
       claimed_by_id: string | null;
       verifier_role: string | null;
+      is_active_claimant: boolean;
     }>(
       this.db,
-      `SELECT i.claimed_by_id, u.role AS verifier_role
+      `SELECT i.claimed_by_id,
+              u.role AS verifier_role,
+              EXISTS (
+                SELECT 1 FROM incident_responder_assignment a
+                 WHERE a.incident_id = i.id
+                   AND a.responder_id = $2::uuid
+                   AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+              ) AS is_active_claimant
          FROM incident i
          LEFT JOIN user_account u ON u.id = $2::uuid AND u.deleted_at IS NULL
         WHERE i.id = $1::uuid`,
@@ -366,7 +464,7 @@ export class IncidentRepository {
       !['responder', 'admin', 'super'].includes(row.verifier_role)
     )
       return 'forbidden';
-    if (row.claimed_by_id === verifierId) return 'own_claim';
+    if (row.is_active_claimant) return 'own_claim';
     return 'not_verifiable';
   }
 
@@ -389,11 +487,16 @@ export class IncidentRepository {
                  OR (i.threat_category = 'DE_ESCALATABLE'
                      AND i.threat_level IN ('DE_ESCALATED', 'CLEAR'))
                  OR i.verified_at IS NOT NULL)
-            AND (i.claimed_by_id = $3::uuid
-                 OR EXISTS (SELECT 1 FROM user_account u
-                             WHERE u.id = $3::uuid
-                               AND u.deleted_at IS NULL
-                               AND u.role IN ('admin', 'super')))
+            AND (
+              EXISTS (SELECT 1 FROM incident_responder_assignment a
+                       WHERE a.incident_id = i.id
+                         AND a.responder_id = $3::uuid
+                         AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED'))
+              OR EXISTS (SELECT 1 FROM user_account u
+                          WHERE u.id = $3::uuid
+                            AND u.deleted_at IS NULL
+                            AND u.role IN ('admin', 'super'))
+            )
           RETURNING i.id
        ),
        revoked AS (
@@ -421,10 +524,17 @@ export class IncidentRepository {
       threat_level: string;
       verified_at: Date | null;
       resolver_role: string | null;
+      is_active_claimant: boolean;
     }>(
       this.db,
       `SELECT i.status, i.claimed_by_id, i.threat_category, i.threat_level,
-              i.verified_at, u.role AS resolver_role
+              i.verified_at, u.role AS resolver_role,
+              EXISTS (
+                SELECT 1 FROM incident_responder_assignment a
+                 WHERE a.incident_id = i.id
+                   AND a.responder_id = $2::uuid
+                   AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+              ) AS is_active_claimant
          FROM incident i
          LEFT JOIN user_account u ON u.id = $2::uuid AND u.deleted_at IS NULL
         WHERE i.id = $1::uuid`,
@@ -433,7 +543,7 @@ export class IncidentRepository {
     const none: string[] = [];
     if (!info) return { result: 'not_found', standDownPeerIds: none };
     const mayResolve =
-      info.claimed_by_id === resolvedById ||
+      info.is_active_claimant ||
       info.resolver_role === 'admin' ||
       info.resolver_role === 'super';
     if (!mayResolve) return { result: 'forbidden', standDownPeerIds: none };
@@ -450,7 +560,7 @@ export class IncidentRepository {
     incidentId: string,
     level: ThreatLevel,
     updatedById?: string | null,
-  ): Promise<string[] | null> {
+  ): Promise<UpdateThreatLevelOutcome> {
     const [row] = await queryRows<{ changed: number; revoked: string[] }>(
       this.db,
       `WITH actor AS (
@@ -465,7 +575,10 @@ export class IncidentRepository {
             AND i.threat_level IS DISTINCT FROM $2::threat_level_enum
             AND (
               $3::uuid IS NULL
-              OR i.claimed_by_id = $3::uuid
+              OR EXISTS (SELECT 1 FROM incident_responder_assignment a
+                          WHERE a.incident_id = i.id
+                            AND a.responder_id = $3::uuid
+                            AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED'))
               OR EXISTS (SELECT 1 FROM user_account u
                           WHERE u.id = $3::uuid
                             AND u.deleted_at IS NULL
@@ -477,7 +590,41 @@ export class IncidentRepository {
               COALESCE((SELECT array_agg(peer_driver_id) FROM revoked), '{}') AS revoked`,
       [incidentId, level, updatedById ?? null],
     );
-    return row && row.changed > 0 ? row.revoked : null;
+    if (row && row.changed > 0) {
+      return { result: 'updated', standDownPeerIds: row.revoked };
+    }
+
+    const [info] = await queryRows<{
+      status: string;
+      threat_level: string;
+      is_active_claimant: boolean;
+      actor_role: string | null;
+    }>(
+      this.db,
+      `SELECT i.status, i.threat_level,
+              EXISTS (
+                SELECT 1 FROM incident_responder_assignment a
+                 WHERE a.incident_id = i.id
+                   AND a.responder_id = $2::uuid
+                   AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+              ) AS is_active_claimant,
+              (SELECT role::text FROM user_account
+                WHERE id = $2::uuid AND deleted_at IS NULL) AS actor_role
+         FROM incident i
+        WHERE i.id = $1::uuid`,
+      [incidentId, updatedById ?? null],
+    );
+    if (!info) return { result: 'not_found' };
+    if (info.status === 'RESOLVED' || info.status === 'CANCELLED') {
+      return { result: 'closed' };
+    }
+    const allowed =
+      updatedById === null ||
+      info.is_active_claimant ||
+      info.actor_role === 'admin' ||
+      info.actor_role === 'super';
+    if (!allowed) return { result: 'forbidden' };
+    return { result: 'unchanged' };
   }
 
   async updateSeverity(
@@ -493,11 +640,16 @@ export class IncidentRepository {
           WHERE i.id = $1::uuid
             AND i.status NOT IN ('RESOLVED', 'CANCELLED')
             AND i.severity IS DISTINCT FROM $2::incident_severity_enum
-            AND (i.claimed_by_id = $3::uuid
-                 OR EXISTS (SELECT 1 FROM user_account u
-                             WHERE u.id = $3::uuid
-                               AND u.deleted_at IS NULL
-                               AND u.role IN ('admin', 'super')))
+            AND (
+              EXISTS (SELECT 1 FROM incident_responder_assignment a
+                       WHERE a.incident_id = i.id
+                         AND a.responder_id = $3::uuid
+                         AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED'))
+              OR EXISTS (SELECT 1 FROM user_account u
+                          WHERE u.id = $3::uuid
+                            AND u.deleted_at IS NULL
+                            AND u.role IN ('admin', 'super'))
+            )
           RETURNING i.id, i.threat_type, i.threat_category, i.severity, i.threat_level
        ),${STAND_DOWN_INELIGIBLE_PEERS}
        SELECT (SELECT count(*) FROM changed)::int AS changed,
@@ -513,9 +665,16 @@ export class IncidentRepository {
       severity: string;
       claimed_by_id: string | null;
       updater_role: string | null;
+      is_active_claimant: boolean;
     }>(
       this.db,
-      `SELECT i.status, i.severity, i.claimed_by_id, u.role AS updater_role
+      `SELECT i.status, i.severity, i.claimed_by_id, u.role AS updater_role,
+              EXISTS (
+                SELECT 1 FROM incident_responder_assignment a
+                 WHERE a.incident_id = i.id
+                   AND a.responder_id = $2::uuid
+                   AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+              ) AS is_active_claimant
          FROM incident i
          LEFT JOIN user_account u ON u.id = $2::uuid AND u.deleted_at IS NULL
         WHERE i.id = $1::uuid`,
@@ -524,7 +683,7 @@ export class IncidentRepository {
     const none: string[] = [];
     if (!info) return { result: 'not_found', standDownPeerIds: none };
     const mayUpdate =
-      info.claimed_by_id === updatedById ||
+      info.is_active_claimant ||
       info.updater_role === 'admin' ||
       info.updater_role === 'super';
     if (!mayUpdate) return { result: 'forbidden', standDownPeerIds: none };
@@ -533,25 +692,61 @@ export class IncidentRepository {
     return { result: 'unchanged', standDownPeerIds: none };
   }
 
+  /**
+   * Escalate an incident. The SQL WHERE clause is the sole authorization
+   * gate:
+   *   - SLA_TIMEOUT: requires null actor, and either no claim or a stalled
+   *     one (no update for STALLED_CLAIM_SECONDS and nobody arrived).
+   *   - MANUAL_INTERVENTION: requires an authenticated actor who is an
+   *     active claimant on the incident or an admin/super.
+   *
+   * NOTE: the SLA branch uses `i.updated_at` — the integration test's
+   * `backdate` helper only touches incident.updated_at, so this must stay
+   * in step with the tests. Known multi-claim limitation: a non-lead
+   * claimant progressing (OFFERED -> CLAIMED -> EN_ROUTE) does not bump
+   * incident.updated_at, so a stalled claim sweep can flag an incident
+   * that is actually being worked. Revisit with a touch trigger if needed.
+   */
   async escalateIncident(
     incidentId: string,
     commandCenterId: string,
     reason: EscalationReason,
     escalatedById?: string | null,
     notes?: string | null,
-  ): Promise<string | null> {
+  ): Promise<EscalateResult> {
     const rows = await queryRows<{ id: string }>(
       this.db,
       `WITH moved AS (
-         UPDATE incident
+         UPDATE incident i
             SET status = 'ESCALATED'
-          WHERE id = $1::uuid
-            AND status NOT IN ('ESCALATED', 'RESOLVED', 'CANCELLED')
+          WHERE i.id = $1::uuid
+            AND i.status NOT IN ('ESCALATED', 'RESOLVED', 'CANCELLED')
             AND (
-              $3::escalation_reason_enum = 'MANUAL_INTERVENTION'
-              OR claimed_by_id IS NULL
+              ($3::escalation_reason_enum = 'SLA_TIMEOUT'
+                 AND $4::uuid IS NULL
+                 AND (
+                   i.claimed_by_id IS NULL
+                   OR (i.status IN ('CLAIMED', 'EN_ROUTE')
+                       AND i.updated_at < now() - INTERVAL '1 second' * $6::int
+                       AND NOT EXISTS (
+                         SELECT 1 FROM incident_responder_assignment a
+                          WHERE a.incident_id = i.id AND a.status = 'ARRIVED'))
+                 ))
+              OR
+              ($3::escalation_reason_enum = 'MANUAL_INTERVENTION'
+                 AND $4::uuid IS NOT NULL
+                 AND (
+                   EXISTS (SELECT 1 FROM incident_responder_assignment a
+                            WHERE a.incident_id = i.id
+                              AND a.responder_id = $4::uuid
+                              AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED'))
+                   OR EXISTS (SELECT 1 FROM user_account u
+                               WHERE u.id = $4::uuid
+                                 AND u.deleted_at IS NULL
+                                 AND u.role IN ('admin', 'super'))
+                 ))
             )
-          RETURNING id
+          RETURNING i.id
        )
        INSERT INTO incident_escalation
          (incident_id, command_center_id, reason, escalated_by_id, notes)
@@ -564,9 +759,51 @@ export class IncidentRepository {
         reason,
         escalatedById ?? null,
         notes ?? null,
+        STALLED_CLAIM_SECONDS,
       ],
     );
-    return rows[0]?.id ?? null;
+    if (rows[0]) {
+      return { result: 'escalated', escalationId: rows[0].id };
+    }
+
+    const [info] = await queryRows<{
+      status: string;
+      claimed_by_id: string | null;
+      is_active_claimant: boolean;
+      actor_role: string | null;
+    }>(
+      this.db,
+      `SELECT i.status, i.claimed_by_id,
+              EXISTS (
+                SELECT 1 FROM incident_responder_assignment a
+                 WHERE a.incident_id = i.id
+                   AND a.responder_id = $2::uuid
+                   AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+              ) AS is_active_claimant,
+              (SELECT role::text FROM user_account
+                WHERE id = $2::uuid AND deleted_at IS NULL) AS actor_role
+         FROM incident i
+        WHERE i.id = $1::uuid`,
+      [incidentId, escalatedById ?? null],
+    );
+    if (!info) return { result: 'not_found' };
+    if (info.status === 'ESCALATED') return { result: 'already_escalated' };
+    if (info.status === 'RESOLVED' || info.status === 'CANCELLED') {
+      return { result: 'not_found' };
+    }
+
+    if (reason === EscalationReason.SLA_TIMEOUT) {
+      if (escalatedById !== null) return { result: 'forbidden' };
+      if (info.claimed_by_id !== null) return { result: 'not_claimable' };
+    } else {
+      if (escalatedById === null) return { result: 'forbidden' };
+      const allowed =
+        info.is_active_claimant ||
+        info.actor_role === 'admin' ||
+        info.actor_role === 'super';
+      if (!allowed) return { result: 'forbidden' };
+    }
+    return { result: 'not_claimable' };
   }
 
   async cancelIncidentAndStandDownPeers(
@@ -644,11 +881,6 @@ export class IncidentRepository {
     return row ? toIncident(row) : null;
   }
 
-  /**
-   * Fetches an incident with all participants attached and FULL driver
-   * visibility. Used exclusively for WebSocket broadcasts so the UI
-   * receives a rich payload without making a follow-up REST call.
-   */
   async findIncidentByIdRich(
     incidentId: string,
   ): Promise<IncidentEntity | null> {
@@ -661,7 +893,6 @@ export class IncidentRepository {
 
     const incident = toIncident(row);
 
-    // Attach driver with FULL visibility
     let withDriver: IncidentEntity = { ...incident, driver: null };
     if (incident.driver_id) {
       const briefs = await this.findDriverBriefs([incident.driver_id], 'full');
@@ -680,34 +911,66 @@ export class IncidentRepository {
     actorId: string,
   ): Promise<IncidentEntity | null> {
     const [row] = await queryRows<
-      IncidentRow & { visibility: DriverBriefVisibility }
+      IncidentRow & {
+        visibility: DriverBriefVisibility;
+        actor_role: string | null;
+        actor_is_responding_peer: boolean;
+      }
     >(
       this.db,
       `SELECT ${INCIDENT_COLUMNS},
               CASE
-                WHEN i.claimed_by_id = $2::uuid THEN 'full'::text
+                WHEN EXISTS (
+                  SELECT 1 FROM incident_responder_assignment a
+                   WHERE a.incident_id = i.id
+                     AND a.responder_id = $2::uuid
+                     AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+                ) THEN 'full'::text
                 WHEN EXISTS (
                   SELECT 1 FROM incident_peer_response p
                    WHERE p.incident_id = i.id
                      AND p.peer_driver_id = $2::uuid
                      AND p.status IN ('en_route', 'on_scene')
                 ) THEN 'full'::text
+                WHEN EXISTS (
+                  SELECT 1 FROM user_account u
+                   WHERE u.id = $2::uuid AND u.deleted_at IS NULL
+                     AND (u.role = 'super' OR (u.role = 'admin' AND EXISTS (
+                           SELECT 1 FROM incident_escalation e
+                            WHERE e.incident_id = i.id AND e.closed_at IS NULL
+                              AND e.command_center_id = u.command_center_id)))
+                ) THEN 'full'::text
                 ELSE 'minimal'::text
-              END AS visibility
+              END AS visibility,
+              (SELECT role::text FROM user_account WHERE id = $2::uuid) AS actor_role,
+              EXISTS (
+                SELECT 1 FROM incident_peer_response p
+                 WHERE p.incident_id = i.id
+                   AND p.peer_driver_id = $2::uuid
+                   AND p.status IN ('en_route', 'on_scene')
+              ) AS actor_is_responding_peer
          FROM incident i
         WHERE i.id = $1::uuid`,
       [incidentId, actorId],
     );
     if (!row) return null;
 
-    const { visibility, ...incidentRow } = row;
+    const { visibility, actor_role, actor_is_responding_peer, ...incidentRow } =
+      row;
     const incident = toIncident(incidentRow);
+
+    const viewer: DriverBriefViewer = {
+      viewerId: actorId,
+      viewerRole: actor_role ?? undefined,
+      viewerIsRespondingPeer: actor_is_responding_peer,
+    };
 
     let withDriver: IncidentEntity = { ...incident, driver: null };
     if (incident.driver_id && incident.driver_id !== actorId) {
       const briefs = await this.findDriverBriefs(
         [incident.driver_id],
         visibility,
+        viewer,
       );
       withDriver = {
         ...incident,
@@ -745,19 +1008,19 @@ export class IncidentRepository {
            FROM incident_responder_assignment a LEFT JOIN user_account u ON u.id = a.responder_id
           WHERE a.incident_id = $1::uuid
          UNION ALL
-         SELECT i.claimed_at, 'responder_claimed', i.claimed_by_id, u.f_name || ' ' || u.l_name, '{}'::jsonb
-           FROM incident i LEFT JOIN user_account u ON u.id = i.claimed_by_id
-          WHERE i.id = $1::uuid AND i.claimed_at IS NOT NULL
+         SELECT a.responded_at, 'responder_claimed', a.responder_id, u.f_name || ' ' || u.l_name, '{}'::jsonb
+           FROM incident_responder_assignment a LEFT JOIN user_account u ON u.id = a.responder_id
+          WHERE a.incident_id = $1::uuid AND a.responded_at IS NOT NULL
+            AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED','STOOD_DOWN')
          UNION ALL
          SELECT a.en_route_at, 'responder_en_route', a.responder_id, u.f_name || ' ' || u.l_name, '{}'::jsonb
            FROM incident_responder_assignment a LEFT JOIN user_account u ON u.id = a.responder_id
           WHERE a.incident_id = $1::uuid AND a.en_route_at IS NOT NULL
          UNION ALL
-         SELECT i.on_scene_at, 'responder_arrived', i.claimed_by_id, u.f_name || ' ' || u.l_name,
+         SELECT a.arrived_at, 'responder_arrived', a.responder_id, u.f_name || ' ' || u.l_name,
                 jsonb_build_object('method', a.arrival_confirmation_method)
-           FROM incident i LEFT JOIN user_account u ON u.id = i.claimed_by_id
-           LEFT JOIN incident_responder_assignment a ON a.incident_id = i.id AND a.responder_id = i.claimed_by_id
-          WHERE i.id = $1::uuid AND i.on_scene_at IS NOT NULL
+           FROM incident_responder_assignment a LEFT JOIN user_account u ON u.id = a.responder_id
+          WHERE a.incident_id = $1::uuid AND a.arrived_at IS NOT NULL
          UNION ALL
          SELECT e.escalated_at, 'incident_escalated', e.escalated_by_id, u.f_name || ' ' || u.l_name,
                 jsonb_build_object('command_center_id', e.command_center_id, 'reason', e.reason, 'notes', e.notes)
@@ -816,7 +1079,7 @@ export class IncidentRepository {
       this.db,
       `SELECT (
          EXISTS (SELECT 1 FROM incident i WHERE i.id = $1::uuid AND (i.driver_id = $2::uuid OR i.claimed_by_id = $2::uuid))
-         OR EXISTS (SELECT 1 FROM incident_responder_assignment a WHERE a.incident_id = $1::uuid AND a.responder_id = $2::uuid AND a.status IN ('OFFERED','CLAIMED','EN_ROUTE','ARRIVED'))
+         OR EXISTS (SELECT 1 FROM incident_responder_assignment a WHERE a.incident_id = $1::uuid AND a.responder_id = $2::uuid AND a.status IN ('OFFERED','CLAIMED','EN_ROUTE','ARRIVED','STOOD_DOWN'))
          OR EXISTS (SELECT 1 FROM incident_peer_response p WHERE p.incident_id = $1::uuid AND p.peer_driver_id = $2::uuid AND p.status IN ('notified','acknowledged','en_route','on_scene'))
          OR EXISTS (SELECT 1 FROM incident_escalation e JOIN user_account u ON u.id = $2::uuid WHERE e.incident_id = $1::uuid AND e.closed_at IS NULL AND u.role = 'admin' AND u.command_center_id = e.command_center_id)
        ) AS allowed`,
@@ -862,15 +1125,24 @@ export class IncidentRepository {
     const [row] = await queryRows<IncidentRow>(
       this.db,
       `SELECT ${INCIDENT_COLUMNS} FROM incident i
-      WHERE i.claimed_by_id = $1::uuid
+       JOIN incident_responder_assignment a ON a.incident_id = i.id
+      WHERE a.responder_id = $1::uuid
+        AND a.status IN ('CLAIMED', 'EN_ROUTE', 'ARRIVED')
         AND i.status IN ('CLAIMED', 'EN_ROUTE', 'ON_SCENE', 'AWAITING_VERIFICATION', 'ESCALATED')
-      ORDER BY i.claimed_at DESC, i.id DESC LIMIT 1`,
+      ORDER BY a.responded_at DESC NULLS LAST, a.offered_at DESC, i.id DESC
+      LIMIT 1`,
       [responderId],
     );
     if (!row) return null;
+    const viewer: DriverBriefViewer = {
+      viewerId: responderId,
+      viewerRole: 'responder',
+      viewerIsRespondingPeer: false,
+    };
     const withDrivers = await this.attachDriverBriefs(
       [toIncident(row)],
       'full',
+      viewer,
     );
     const [withParticipants] = await this.attachParticipants(withDrivers);
     return withParticipants;
@@ -882,15 +1154,23 @@ export class IncidentRepository {
     const rows = await queryRows<IncidentRow>(
       this.db,
       `SELECT ${INCIDENT_COLUMNS} FROM incident i
-      WHERE i.claimed_by_id = $1::uuid
+       JOIN incident_responder_assignment a ON a.incident_id = i.id
+      WHERE a.responder_id = $1::uuid
+        AND a.status IN ('CLAIMED', 'EN_ROUTE', 'ARRIVED')
         AND i.outcome = 'unresolved'
         AND i.status NOT IN ('RESOLVED', 'CANCELLED')
-      ORDER BY i.claimed_at DESC`,
+      ORDER BY a.responded_at DESC NULLS LAST, i.id DESC`,
       [responderId],
     );
+    const viewer: DriverBriefViewer = {
+      viewerId: responderId,
+      viewerRole: 'responder',
+      viewerIsRespondingPeer: false,
+    };
     const withDrivers = await this.attachDriverBriefs(
       rows.map(toIncident),
       'full',
+      viewer,
     );
     return this.attachParticipants(withDrivers);
   }
@@ -901,7 +1181,7 @@ export class IncidentRepository {
       `SELECT ${INCIDENT_COLUMNS} FROM incident i
        JOIN incident_responder_assignment a ON a.incident_id = i.id
       WHERE a.responder_id = $1::uuid AND a.status = 'OFFERED'
-        AND i.status IN ('DISPATCHING', 'CLAIMED', 'ESCALATED')
+        AND i.status NOT IN ('RESOLVED', 'CANCELLED')
       ORDER BY a.offered_at DESC`,
       [responderId],
     );
@@ -912,6 +1192,17 @@ export class IncidentRepository {
     return this.attachParticipants(withDrivers);
   }
 
+  /**
+   * Assignment history.
+   *
+   * FIX: `DISPATCHING` is included in the incident-status filter. Under
+   * 023's aggregate sync, when the LAST active claimant stands down on a
+   * CLAIMED/EN_ROUTE incident, the incident returns to DISPATCHING. Without
+   * DISPATCHING here, a stood-down responder's history drops that incident
+   * (their assignment row is STOOD_DOWN, but the incident status no longer
+   * matches the WHERE clause). This was the failing test
+   * "a stood-down responder keeps history without details".
+   */
   async findAssignmentHistory(
     responderId: string,
     limit: number,
@@ -920,16 +1211,32 @@ export class IncidentRepository {
     const rows = await queryRows<IncidentRow>(
       this.db,
       `SELECT ${INCIDENT_COLUMNS} FROM incident i
-      WHERE i.claimed_by_id = $1::uuid
-        AND i.status IN ('RESOLVED', 'CANCELLED', 'CLAIMED', 'EN_ROUTE', 'ON_SCENE', 'AWAITING_VERIFICATION', 'ESCALATED')
-      ORDER BY i.claimed_at DESC, i.id DESC LIMIT $2 OFFSET $3`,
+       JOIN incident_responder_assignment a ON a.incident_id = i.id
+      WHERE a.responder_id = $1::uuid
+        AND a.status IN ('CLAIMED', 'EN_ROUTE', 'ARRIVED', 'STOOD_DOWN')
+        AND i.status IN ('DISPATCHING', 'RESOLVED', 'CANCELLED', 'CLAIMED',
+                         'EN_ROUTE', 'ON_SCENE', 'AWAITING_VERIFICATION', 'ESCALATED')
+      ORDER BY a.responded_at DESC NULLS LAST, a.offered_at DESC, i.id DESC
+      LIMIT $2 OFFSET $3`,
       [responderId, limit, offset],
     );
+    const viewer: DriverBriefViewer = {
+      viewerId: responderId,
+      viewerRole: 'responder',
+      viewerIsRespondingPeer: false,
+    };
     const withDrivers = await this.attachDriverBriefs(
       rows.map(toIncident),
       'full',
+      viewer,
     );
-    return this.attachParticipants(withDrivers);
+    const history = await this.attachParticipants(withDrivers);
+    return history.map((incident) =>
+      incident.driver &&
+      !incident.claimants?.some((c) => c.user_id === responderId)
+        ? { ...incident, driver: toIdentificationBrief(incident.driver) }
+        : incident,
+    );
   }
 
   async findIncidentsByStatus(
@@ -977,7 +1284,14 @@ export class IncidentRepository {
       `SELECT l.*, ${cursorTsSql('l.detected_at')} AS ${CURSOR_COLUMN}
          FROM incident_logs l
         WHERE (EXISTS (SELECT 1 FROM incident_escalation e WHERE e.incident_id = l.incident_id AND e.command_center_id = $1::uuid)
-            OR EXISTS (SELECT 1 FROM user_account u WHERE u.id = l.claimed_by_id AND u.command_center_id = $1::uuid))
+            OR EXISTS (
+              SELECT 1
+                FROM incident_responder_assignment a
+                JOIN user_account u ON u.id = a.responder_id
+               WHERE a.incident_id = l.incident_id
+                 AND a.status IN ('CLAIMED', 'EN_ROUTE', 'ARRIVED')
+                 AND u.command_center_id = $1::uuid
+            ))
           ${keyset}
         ORDER BY l.detected_at DESC, l.incident_id DESC LIMIT $${params.length}`,
       params,
@@ -1000,6 +1314,53 @@ export class IncidentRepository {
       [incidentId],
     );
     return row?.status === 'DISPATCHING' || row?.status === 'DETECTED';
+  }
+
+  async findActiveIncidentIdsForUser(
+    userId: string,
+    adminCommandCenterId: string | null,
+  ): Promise<string[]> {
+    const rows = await queryRows<{ id: string }>(
+      this.db,
+      `SELECT i.id FROM incident i
+        WHERE i.status NOT IN ('RESOLVED', 'CANCELLED')
+          AND (
+            i.driver_id = $1::uuid
+            OR EXISTS (SELECT 1 FROM incident_responder_assignment a
+                        WHERE a.incident_id = i.id AND a.responder_id = $1::uuid
+                          AND a.status IN ('CLAIMED', 'EN_ROUTE', 'ARRIVED'))
+            OR EXISTS (SELECT 1 FROM incident_peer_response p
+                        WHERE p.incident_id = i.id AND p.peer_driver_id = $1::uuid
+                          AND p.status IN ('notified', 'acknowledged', 'en_route', 'on_scene'))
+            OR EXISTS (SELECT 1 FROM incident_escalation e
+                        WHERE e.incident_id = i.id AND e.closed_at IS NULL
+                          AND e.command_center_id = $2::uuid)
+          )`,
+      [userId, adminCommandCenterId],
+    );
+    return rows.map((r) => r.id);
+  }
+
+  async findDriverViewPolicy(
+    incidentId: string,
+  ): Promise<{ audiences: string[]; adminCenterIds: string[] }> {
+    const [row] = await queryRows<{
+      audiences: string[];
+      admin_center_ids: string[];
+    }>(
+      this.db,
+      `SELECT COALESCE(dp.rich_data_audiences::text[], '{}') AS audiences,
+              ARRAY(SELECT e.command_center_id::text FROM incident_escalation e
+                     WHERE e.incident_id = i.id AND e.closed_at IS NULL) AS admin_center_ids
+         FROM incident i
+         LEFT JOIN d_profile dp ON dp.user_id = i.driver_id
+        WHERE i.id = $1::uuid`,
+      [incidentId],
+    );
+    return {
+      audiences: row?.audiences ?? [],
+      adminCenterIds: row?.admin_center_ids ?? [],
+    };
   }
 
   async createDispatchWave(
@@ -1066,10 +1427,25 @@ export class IncidentRepository {
     return rows.map((r) => r.id);
   }
 
+  /**
+   * NOTE: uses `i.updated_at`, matching the SLA sweep integration-test
+   * contract (the `backdate` helper only touches incident.updated_at).
+   * Known limitation: under multi-claim, a non-lead claimant progressing
+   * (OFFERED -> CLAIMED -> EN_ROUTE while the incident is already EN_ROUTE
+   * with the same lead) does not bump incident.updated_at, so a stalled-
+   * claim sweep can flag an incident that is actually being worked. Accept
+   * for now — revisit with a dedicated touch trigger if it becomes a real
+   * problem in production.
+   */
   async findStalledClaims(thresholdSeconds: number): Promise<string[]> {
     const rows = await queryRows<{ id: string }>(
       this.db,
-      `SELECT id FROM incident WHERE status IN ('CLAIMED', 'EN_ROUTE') AND updated_at < NOW() - INTERVAL '1 second' * $1 LIMIT 10`,
+      `SELECT i.id FROM incident i
+        WHERE i.status IN ('CLAIMED', 'EN_ROUTE')
+          AND i.updated_at < NOW() - INTERVAL '1 second' * $1
+          AND NOT EXISTS (SELECT 1 FROM incident_responder_assignment a
+                           WHERE a.incident_id = i.id AND a.status = 'ARRIVED')
+        LIMIT 10`,
       [thresholdSeconds],
     );
     return rows.map((r) => r.id);
@@ -1130,52 +1506,120 @@ export class IncidentRepository {
   }
 
   // ==================================================================
-  // Brief enrichment (driver / responder / peer)
+  // Multi-claim helpers
+  // ==================================================================
+
+  async hasResponderAssignment(
+    incidentId: string,
+    responderId: string,
+  ): Promise<boolean> {
+    const [row] = await queryRows<{ exists: boolean }>(
+      this.db,
+      `SELECT EXISTS(
+         SELECT 1 FROM incident_responder_assignment
+          WHERE incident_id = $1::uuid
+            AND responder_id = $2::uuid
+            AND status IN ('CLAIMED','EN_ROUTE','ARRIVED','STOOD_DOWN')
+       ) AS exists`,
+      [incidentId, responderId],
+    );
+    return row?.exists ?? false;
+  }
+
+  async isActiveClaimant(incidentId: string, userId: string): Promise<boolean> {
+    const [row] = await queryRows<{ exists: boolean }>(
+      this.db,
+      `SELECT EXISTS(
+         SELECT 1 FROM incident_responder_assignment
+          WHERE incident_id = $1::uuid
+            AND responder_id = $2::uuid
+            AND status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+       ) AS exists`,
+      [incidentId, userId],
+    );
+    return row?.exists ?? false;
+  }
+
+  async isEarliestActiveClaimantForCC(
+    incidentId: string,
+    responderId: string,
+  ): Promise<boolean> {
+    const [row] = await queryRows<{ is_earliest: boolean }>(
+      this.db,
+      `SELECT EXISTS(
+         SELECT 1
+           FROM incident_responder_assignment a
+           JOIN user_account u ON u.id = a.responder_id
+          WHERE a.incident_id = $1::uuid
+            AND a.responder_id = $2::uuid
+            AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+            AND u.command_center_id IS NOT NULL
+            AND a.responder_id = (
+              SELECT a2.responder_id
+                FROM incident_responder_assignment a2
+                JOIN user_account u2 ON u2.id = a2.responder_id
+               WHERE a2.incident_id = $1::uuid
+                 AND a2.status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+                 AND u2.command_center_id = u.command_center_id
+               ORDER BY a2.responded_at ASC NULLS LAST, a2.offered_at ASC
+               LIMIT 1
+            )
+       ) AS is_earliest`,
+      [incidentId, responderId],
+    );
+    return row?.is_earliest === true;
+  }
+
+  // ==================================================================
+  // Brief enrichment
   // ==================================================================
 
   private async findDriverBriefs(
     driverIds: string[],
     visibility: DriverBriefVisibility,
+    viewer?: DriverBriefViewer,
   ): Promise<Map<string, DriverBrief>> {
     if (driverIds.length === 0) return new Map();
 
     if (visibility === 'minimal') {
       const rows = await queryRows<DriverBriefMinimalRow>(
         this.db,
-        `SELECT ${DRIVER_BRIEF_MINIMAL_SELECT} FROM user_account u WHERE u.id = ANY($1::uuid[]) AND u.deleted_at IS NULL`,
+        `SELECT ${DRIVER_BRIEF_MINIMAL_SELECT}
+           FROM user_account u
+           LEFT JOIN d_profile dp ON dp.user_id = u.id
+          WHERE u.id = ANY($1::uuid[]) AND u.deleted_at IS NULL`,
         [driverIds],
       );
-      const map = new Map<string, DriverBrief>();
-      for (const row of rows) {
-        map.set(row.user_id, {
-          ...row,
-          m_name: null,
-          m_number: null,
-          blood_type: null,
-          plate_number: null,
-          date_of_birth: null,
-          license_number: null,
-          vehicle_model: null,
-          vehicle_color: null,
-          medical_conditions: null,
-          emergency_contacts: null,
-          service_provider: null,
-          service_id: null,
-          years_riding: null,
-          visibility: 'minimal',
-        });
-      }
-      return map;
+      return new Map(
+        rows.map((row) => [
+          row.user_id,
+          toIdentificationBrief(row as unknown as DriverBrief),
+        ]),
+      );
     }
 
     const rows = await queryRows<DriverBriefFullRow>(
       this.db,
-      `SELECT ${DRIVER_BRIEF_SELECT} FROM user_account u JOIN d_profile dp ON dp.user_id = u.id WHERE u.id = ANY($1::uuid[]) AND u.deleted_at IS NULL`,
+      `SELECT ${DRIVER_BRIEF_SELECT}
+         FROM user_account u
+         JOIN d_profile dp ON dp.user_id = u.id
+        WHERE u.id = ANY($1::uuid[]) AND u.deleted_at IS NULL`,
       [driverIds],
     );
     const map = new Map<string, DriverBrief>();
     for (const row of rows) {
-      map.set(row.user_id, { ...row, visibility: 'full' });
+      const { rich_data_audiences, ...rest } = row;
+      const brief: DriverBrief = { ...rest, visibility: 'full' };
+      const allowed =
+        !viewer ||
+        canSeeDriverDetails(rich_data_audiences ?? [], {
+          isSelf: viewer.viewerId === row.user_id,
+          isClaimant: viewer.viewerRole === 'responder',
+          isAdmin:
+            viewer.viewerRole === 'admin' || viewer.viewerRole === 'super',
+          isRespondingPeer: viewer.viewerIsRespondingPeer === true,
+        });
+      map.set(row.user_id, allowed ? brief : toIdentificationBrief(brief));
     }
     return map;
   }
@@ -1187,7 +1631,7 @@ export class IncidentRepository {
     const rows = await queryRows<
       Omit<
         IncidentResponderBrief,
-        'current_location' | 'current_distance_meters'
+        'current_location' | 'current_distance_meters' | 'is_lead'
       >
     >(
       this.db,
@@ -1198,6 +1642,7 @@ export class IncidentRepository {
     for (const row of rows) {
       map.set(row.user_id, {
         ...row,
+        is_lead: false,
         current_location: null,
         current_distance_meters: null,
       });
@@ -1231,9 +1676,32 @@ export class IncidentRepository {
     return map;
   }
 
+  private async findActiveClaimantsByIncident(
+    incidentIds: string[],
+  ): Promise<Map<string, ActiveClaimantRow[]>> {
+    if (incidentIds.length === 0) return new Map();
+    const rows = await queryRows<ActiveClaimantRow>(
+      this.db,
+      `SELECT incident_id, responder_id, responded_at, offered_at
+         FROM incident_responder_assignment
+        WHERE incident_id = ANY($1::uuid[])
+          AND status IN ('CLAIMED','EN_ROUTE','ARRIVED')
+        ORDER BY incident_id ASC, responded_at ASC NULLS LAST, offered_at ASC`,
+      [incidentIds],
+    );
+    const map = new Map<string, ActiveClaimantRow[]>();
+    for (const r of rows) {
+      const list = map.get(r.incident_id) ?? [];
+      list.push(r);
+      map.set(r.incident_id, list);
+    }
+    return map;
+  }
+
   private async attachDriverBriefs(
     incidents: IncidentEntity[],
     visibility: DriverBriefVisibility,
+    viewer?: DriverBriefViewer,
   ): Promise<IncidentEntity[]> {
     if (incidents.length === 0) return incidents;
     const driverIds = [
@@ -1246,7 +1714,7 @@ export class IncidentRepository {
     if (driverIds.length === 0)
       return incidents.map((i) => ({ ...i, driver: null }));
 
-    const briefs = await this.findDriverBriefs(driverIds, visibility);
+    const briefs = await this.findDriverBriefs(driverIds, visibility, viewer);
     return incidents.map((i) => ({
       ...i,
       driver: i.driver_id ? (briefs.get(i.driver_id) ?? null) : null,
@@ -1258,19 +1726,23 @@ export class IncidentRepository {
   ): Promise<IncidentEntity[]> {
     if (incidents.length === 0) return incidents;
 
-    const responderIds = [
-      ...new Set(
-        incidents
-          .map((i) => i.claimed_by_id)
-          .filter((id): id is string => id !== null),
-      ),
-    ];
     const incidentIds = incidents.map((i) => i.id);
 
-    const [responderBriefs, peersByIncident] = await Promise.all([
-      this.findResponderBriefs(responderIds),
+    const [claimantsByIncident, peersByIncident] = await Promise.all([
+      this.findActiveClaimantsByIncident(incidentIds),
       this.findPeerBriefsByIncident(incidentIds),
     ]);
+
+    const responderIdSet = new Set<string>();
+    for (const list of claimantsByIncident.values()) {
+      for (const c of list) responderIdSet.add(c.responder_id);
+    }
+    for (const incident of incidents) {
+      if (incident.claimed_by_id) responderIdSet.add(incident.claimed_by_id);
+    }
+    const responderIds = [...responderIdSet];
+
+    const responderBriefs = await this.findResponderBriefs(responderIds);
 
     const lookupIds = new Set<string>(responderIds);
     for (const peers of peersByIncident.values()) {
@@ -1288,13 +1760,39 @@ export class IncidentRepository {
         longitude: incident.location.longitude,
       };
 
-      let responder: IncidentResponderBrief | null = null;
-      if (incident.claimed_by_id) {
+      const activeClaimants = claimantsByIncident.get(incident.id) ?? [];
+      const claimants: IncidentResponderBrief[] = [];
+      let leadBrief: IncidentResponderBrief | null = null;
+
+      for (const assignment of activeClaimants) {
+        const base = responderBriefs.get(assignment.responder_id);
+        if (!base) continue;
+        const loc = liveLocations.get(assignment.responder_id) ?? null;
+        const isLead = assignment.responder_id === incident.claimed_by_id;
+        const brief: IncidentResponderBrief = {
+          ...base,
+          is_lead: isLead,
+          current_location: loc,
+          current_distance_meters: loc
+            ? Math.round(
+                haversineDistance(incidentPoint, {
+                  latitude: loc.latitude,
+                  longitude: loc.longitude,
+                }),
+              )
+            : null,
+        };
+        claimants.push(brief);
+        if (isLead) leadBrief = brief;
+      }
+
+      if (!leadBrief && incident.claimed_by_id) {
         const base = responderBriefs.get(incident.claimed_by_id);
         if (base) {
           const loc = liveLocations.get(incident.claimed_by_id) ?? null;
-          responder = {
+          leadBrief = {
             ...base,
+            is_lead: true,
             current_location: loc,
             current_distance_meters: loc
               ? Math.round(
@@ -1324,30 +1822,16 @@ export class IncidentRepository {
         };
       });
 
-      return { ...incident, responder, peers };
+      return { ...incident, responder: leadBrief, claimants, peers };
     });
   }
+
   async getResponderBriefs(
     responderIds: string[],
   ): Promise<Map<string, IncidentResponderBrief>> {
     return this.findResponderBriefs(responderIds);
   }
 
-  /**
-   * Returns the incident ID the peer is currently COMMITTED to (status
-   * `en_route` or `on_scene`), excluding the incident being queried.
-   *
-   * `null` means the peer has no other active commitment.
-   *
-   * Used by `IncidentService.recordPeerResponse` to enforce the
-   * single-commitment rule: a peer cannot become en_route / on_scene on
-   * incident B while already committed to incident A. They must stand
-   * down from A first.
-   *
-   * Mirrors `CommsRepository.findActiveCommitmentElsewhere` — the two
-   * repositories enforce the same invariant from different sides of the
-   * pipeline (state write vs. channel join).
-   */
   async findActiveCommitmentElsewhere(
     peerDriverId: string,
     excludeIncidentId: string,

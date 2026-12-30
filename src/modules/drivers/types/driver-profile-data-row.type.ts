@@ -48,6 +48,7 @@ export type DriverProfileDataRow = Pick<
     | 'vehicle_color'
     | 'medical_conditions'
     | 'data_sharing_consented_at'
+    | 'rich_data_audiences' // added somewhat
   > & {
     updated_at: Date;
   };

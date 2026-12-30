@@ -36,6 +36,7 @@ export interface IncidentEntity {
   status: IncidentStatus;
   outcome: IncidentOutcome;
 
+  /** Lead claimant id (earliest active, rotated on stand-down). */
   claimed_by_id: string | null;
   claimed_at: Date | null;
 
@@ -50,9 +51,16 @@ export interface IncidentEntity {
   verified_at: Date | null;
   verification_notes: string | null;
 
-  // 🚨 NEW FIELDS FOR MAP UI 🚨
-  /** The responder who claimed this incident (with live location). */
+  /** Lead claimant brief — same as `claimants.find(c => c.is_lead)`. */
   responder?: IncidentResponderBrief | null;
+
+  /**
+   * All active claimants (CLAIMED / EN_ROUTE / ARRIVED), ordered by
+   * `responded_at ASC, offered_at ASC`. Each entry has `is_lead: boolean`.
+   * Stand-down claimants are excluded.
+   */
+  claimants?: IncidentResponderBrief[];
+
   /** Peers who are actively en_route or on_scene (with live locations). */
   peers?: IncidentPeerBrief[];
 

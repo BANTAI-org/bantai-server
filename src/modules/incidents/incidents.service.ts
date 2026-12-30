@@ -24,6 +24,7 @@ import { ThreatCategory } from './enums/threat-category.enum';
 import { ThreatLevel } from './enums/threat-level.enum';
 import { ThreatType } from './enums/threat-type.enum';
 import { TriggerSource } from './enums/trigger-source.enum';
+import { ClaimResult } from './incidents.repository';
 
 import type {
   IncidentReportSummaryQueryDto,
@@ -49,11 +50,12 @@ import {
 import { IncidentEntity } from './interfaces/incident-entity.interface';
 import { IncidentLogEntity } from './interfaces/incident-log-entity.interface';
 import { IncidentReportEntity } from './interfaces/incident-report-entity.interface';
+import { isPhysicalPeerResponse } from './utils/peer-help-policy.util';
 import {
-  isPeerHelpEligible,
-  isPhysicalPeerResponse,
-} from './utils/peer-help-policy.util';
-import { IncidentRepository } from './incidents.repository';
+  EscalateResult,
+  IncidentRepository,
+  UpdateThreatLevelOutcome,
+} from './incidents.repository';
 import { IncidentReportRepository } from './incidents-report.repository';
 import { TrackingService } from './incident-tracking.service';
 import { ReviewResult } from './types/datas/incident-report-datas/create-report-data.types';
@@ -195,16 +197,21 @@ export class IncidentService {
     return this.createIncident(dto, deviceData.driverId);
   }
 
+  /**
+   * Claim an incident. Cap of 3 active claimants per incident.
+   */
   async claimIncident(incidentId: string, responderId: string): Promise<void> {
-    let won: boolean;
+    let result: ClaimResult;
     try {
-      won = await this.incidentRepository.claimIncident(
+      result = await this.incidentRepository.claimIncident(
         incidentId,
         responderId,
       );
     } catch (error) {
       if (isPgError(error, '23514')) {
-        throw new ConflictException('This incident is already closed');
+        throw new ConflictException(
+          'This incident already has 3 active claimants',
+        );
       }
       if (isPgError(error, '40P01') || isPgError(error, '23505')) {
         throw new ConflictException(
@@ -213,7 +220,17 @@ export class IncidentService {
       }
       throw error;
     }
-    if (!won) {
+    if (result === 'is_verifier') {
+      throw new ForbiddenException(
+        'You cannot claim an incident you verified — verification and response must be done by different people',
+      );
+    }
+    if (result === 'cap_reached') {
+      throw new ConflictException(
+        'This incident already has 3 active claimants',
+      );
+    }
+    if (result === 'no_offer') {
       throw new ConflictException(
         'This incident was already claimed, or the offer is no longer open',
       );
@@ -231,8 +248,7 @@ export class IncidentService {
         await this.incidentRepository.findIncidentById(incidentId);
       this.logger.warn(
         `markEnRoute failed: incidentId=${incidentId}, responderId=${responderId}, ` +
-          `incident.status=${incident?.status ?? 'NOT_FOUND'}, ` +
-          `claimed_by_id=${incident?.claimed_by_id ?? 'NULL'}`,
+          `incident.status=${incident?.status ?? 'NOT_FOUND'}`,
       );
       throw new ConflictException(
         'You can only head to the scene after claiming this incident',
@@ -281,7 +297,10 @@ export class IncidentService {
     method: ArrivalConfirmationMethod,
     confirmedById: string | null,
   ): Promise<void> {
-    const tracking = await this.trackingService.computeTracking(incidentId);
+    const tracking = await this.trackingService.computeDistanceForResponder(
+      incidentId,
+      responderId,
+    );
     if (!tracking) {
       throw new NotFoundException('Incident not found');
     }
@@ -334,11 +353,6 @@ export class IncidentService {
     const incident = await this.incidentRepository.findIncidentById(incidentId);
     if (!incident) throw new NotFoundException('Incident not found');
 
-    // The victim cannot act as a peer on their own incident. Defense in
-    // depth: PeerDispatchService excludes the victim from `nearby` before
-    // persisting, but if a self-row ever re-enters incident_peer_response
-    // (manual insert, future code path), this gate fails loudly instead
-    // of silently letting the victim commit to their own incident.
     if (incident.driver_id === peerDriverId) {
       throw new ForbiddenException(
         'You cannot respond as a peer to your own incident',
@@ -350,12 +364,6 @@ export class IncidentService {
       incident.status === IncidentStatus.CANCELLED
     ) {
       throw new ConflictException('This incident is already closed');
-    }
-
-    if (isPhysicalPeerResponse(status) && !isPeerHelpEligible(incident)) {
-      throw new ForbiddenException(
-        'This incident is too dangerous for riders to attend. Please keep clear of the area.',
-      );
     }
 
     if (isPhysicalPeerResponse(status)) {
@@ -404,7 +412,7 @@ export class IncidentService {
     );
     if (!ok) {
       throw new ConflictException(
-        'Verification can only be requested by the claimant, once on scene',
+        'Verification can only be requested by an arrived responder, once on scene',
       );
     }
     await this.announceStatus(incidentId);
@@ -431,7 +439,7 @@ export class IncidentService {
         );
       case 'own_claim':
         throw new ForbiddenException(
-          'You cannot verify an incident you claimed yourself',
+          'You cannot verify an incident you are actively responding to',
         );
       default:
         throw new ConflictException(
@@ -467,7 +475,7 @@ export class IncidentService {
         throw new NotFoundException('Incident not found');
       case 'forbidden':
         throw new ForbiddenException(
-          'Only the claimant, an admin or a super can resolve this incident',
+          'Only an active claimant, an admin or a super can resolve this incident',
         );
       case 'invalid_outcome':
         throw new BadRequestException(
@@ -491,24 +499,39 @@ export class IncidentService {
     await this.announceStatus(incidentId);
   }
 
+  /**
+   * Update threat level. The repo's WHERE-clause is the authorization
+   * gate (active claimant | admin | super | null-actor system call);
+   * failures are discriminated so each maps to the right HTTP status.
+   */
   async updateThreatLevel(
     incidentId: string,
     level: ThreatLevel,
     updatedById: string | null,
   ): Promise<void> {
-    const standDownPeerIds = await this.incidentRepository.updateThreatLevel(
-      incidentId,
-      level,
-      updatedById,
-    );
-    if (standDownPeerIds === null) {
-      throw new ConflictException(
-        'Incident not found, already closed, or already at that threat level',
+    const outcome: UpdateThreatLevelOutcome =
+      await this.incidentRepository.updateThreatLevel(
+        incidentId,
+        level,
+        updatedById,
+      );
+
+    if (outcome.result === 'unchanged') return;
+    if (outcome.result === 'not_found') {
+      throw new NotFoundException('Incident not found');
+    }
+    if (outcome.result === 'forbidden') {
+      throw new ForbiddenException(
+        'Only an active claimant, an admin or a super can update the threat level',
       );
     }
+    if (outcome.result === 'closed') {
+      throw new ConflictException('This incident is already closed');
+    }
+    // outcome.result === 'updated'
     await this.announcePeerStandDown(
       incidentId,
-      standDownPeerIds,
+      outcome.standDownPeerIds,
       'threat_level_changed',
     );
     await this.afterIncidentChange(incidentId, (incident) => {
@@ -540,7 +563,7 @@ export class IncidentService {
         throw new NotFoundException('Incident not found');
       case 'forbidden':
         throw new ForbiddenException(
-          'Only the claimant, an admin or a super can assess severity',
+          'Only an active claimant, an admin or a super can assess severity',
         );
       case 'closed':
         throw new ConflictException('This incident is already closed');
@@ -560,6 +583,15 @@ export class IncidentService {
     });
   }
 
+  /**
+   * Escalate an incident. The repo's WHERE-clause is the authorization
+   * gate:
+   *   - SLA_TIMEOUT: requires null actor and no claim (system-driven).
+   *   - MANUAL_INTERVENTION: requires an authenticated actor who is an
+   *     active claimant on the incident or an admin/super.
+   *
+   * Failures are discriminated so the caller gets the right status code.
+   */
   async escalateIncident(
     incidentId: string,
     commandCenterId: string,
@@ -567,9 +599,9 @@ export class IncidentService {
     escalatedById: string | null,
     notes?: string | null,
   ): Promise<string> {
-    let escalationId: string | null;
+    let outcome: EscalateResult;
     try {
-      escalationId = await this.incidentRepository.escalateIncident(
+      outcome = await this.incidentRepository.escalateIncident(
         incidentId,
         commandCenterId,
         reason,
@@ -582,13 +614,25 @@ export class IncidentService {
       }
       throw error;
     }
-    if (escalationId === null) {
-      throw new ConflictException(
-        'Incident not found, already closed, or already escalated',
+
+    if (outcome.result === 'not_found') {
+      throw new NotFoundException('Incident not found');
+    }
+    if (outcome.result === 'already_escalated') {
+      throw new ConflictException('This incident is already escalated');
+    }
+    if (outcome.result === 'forbidden') {
+      throw new ForbiddenException(
+        'Only an active claimant, an admin or a super can escalate this incident',
       );
     }
-
-    const id = escalationId;
+    if (outcome.result === 'not_claimable') {
+      throw new ConflictException(
+        'This incident cannot be escalated in its current state',
+      );
+    }
+    // outcome.result === 'escalated'
+    const id = outcome.escalationId;
     await this.afterIncidentChange(incidentId, (incident) => {
       const status: IncidentStatusChangedEvent = {
         ...this.base(incident),
@@ -603,9 +647,13 @@ export class IncidentService {
       };
       this.events.emit(IncidentEvents.ESCALATED, escalated);
 
-      if (incident.claimed_by_id) {
+      const claimantIds = (incident.claimants ?? []).map((c) => c.user_id);
+      if (claimantIds.length === 0 && incident.claimed_by_id) {
+        claimantIds.push(incident.claimed_by_id);
+      }
+      for (const userId of claimantIds) {
         this.events.emit('notification.created', {
-          userId: incident.claimed_by_id,
+          userId,
           title: 'Incident escalated',
           body: 'The incident you are handling has been escalated to a command center.',
           type: 'incident_escalated',
@@ -706,25 +754,12 @@ export class IncidentService {
     );
     if (!allowed) throw new ForbiddenException('You cannot view this incident');
 
-    if (role === Role.DRIVER) {
-      const enriched = await this.incidentRepository.findIncidentByIdForActor(
-        incidentId,
-        userId,
-      );
-      if (!enriched) throw new NotFoundException('Incident not found');
-      return enriched;
-    }
-
-    if (role === Role.RESPONDER) {
-      const enriched = await this.incidentRepository.findIncidentByIdForActor(
-        incidentId,
-        userId,
-      );
-      if (!enriched) throw new NotFoundException('Incident not found');
-      return enriched;
-    }
-
-    return this.getIncident(incidentId);
+    const enriched = await this.incidentRepository.findIncidentByIdForActor(
+      incidentId,
+      userId,
+    );
+    if (!enriched) throw new NotFoundException('Incident not found');
+    return enriched;
   }
 
   async getTimeline(
@@ -769,6 +804,17 @@ export class IncidentService {
     dto: CreateIncidentReportDto,
     reporterId: string,
   ): Promise<string> {
+    const isEarliest =
+      await this.incidentRepository.isEarliestActiveClaimantForCC(
+        dto.incident_id,
+        reporterId,
+      );
+    if (!isEarliest) {
+      throw new ForbiddenException(
+        'Only the earliest active claimant from your command center can create the report',
+      );
+    }
+
     let reportId: string | null;
     try {
       reportId = await this.incidentReportRepository.createReport({
@@ -951,10 +997,18 @@ export class IncidentService {
     if (!report) throw new NotFoundException('Report not found');
 
     const role: string = actor.role;
-    const allowed =
+    let allowed =
       role === 'super' ||
       report.assigned_reporter_id === actor.id ||
       (role === 'admin' && actor.commandCenterId === report.command_center_id);
+
+    if (!allowed && role === 'responder') {
+      allowed = await this.incidentRepository.hasResponderAssignment(
+        report.incident_id,
+        actor.id,
+      );
+    }
+
     if (!allowed) {
       throw new ForbiddenException('You cannot view this report');
     }
@@ -1031,11 +1085,15 @@ export class IncidentService {
       command_center_id?: string;
       assigned_reporter_id?: string;
     },
-  ): { commandCenterId?: string | null; reporterId?: string | null } {
+  ): {
+    commandCenterId?: string | null;
+    reporterId?: string | null;
+    responderId?: string | null;
+  } {
     const role: string = actor.role;
 
     if (role === 'responder') {
-      return { reporterId: actor.id };
+      return { responderId: actor.id };
     }
 
     if (role === 'admin') {
@@ -1136,6 +1194,7 @@ export class IncidentService {
       incidentId: incident.id,
       driverId: incident.driver_id,
       claimedById: incident.claimed_by_id,
+      claimants: incident.claimants || [],
       updatedAt: incident.updated_at.toISOString(),
 
       status: incident.status,

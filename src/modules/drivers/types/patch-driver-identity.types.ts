@@ -1,4 +1,5 @@
 import { DriverProfileEntity } from '../interfaces/driver-profile.entity';
+
 /**
  * Columns the schema leaves nullable but the wizard always fills, so a
  * patch may replace them and never clear them.
@@ -19,7 +20,8 @@ type PatchableProfileKeys =
   | 'fleet_operator_id'
   | 'vehicle_model'
   | 'vehicle_color'
-  | 'medical_conditions';
+  | 'medical_conditions'
+  | 'rich_data_audiences';
 
 /**
  * What a driver may change on d_profile. Every key is optional
@@ -31,6 +33,9 @@ type PatchableProfileKeys =
  * (service_id_requires_provider): a value for angkas / move_it /
  * joyride, null for independent. The service nulls service_id
  * automatically when switching to independent.
+ *
+ * rich_data_audiences is an array — sending [] is a valid "turn sharing
+ * off" patch, distinct from omitting the key.
  */
 export type DriverProfilePatch = Partial<
   Omit<Pick<DriverProfileEntity, PatchableProfileKeys>, NeverClearedKeys> & {

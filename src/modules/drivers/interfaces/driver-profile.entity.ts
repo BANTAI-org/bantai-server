@@ -1,3 +1,4 @@
+import { RichDataAudienceEnum } from '../../incidents/enums/rich-data-audience.enum';
 import { BloodTypeEnum } from '../../responders/enums/blood-type.enum';
 import { ServiceProviderEnum } from '../../responders/enums/service-provider.enum';
 
@@ -53,4 +54,10 @@ export interface DriverProfileEntity {
   vehicle_color: string;
   medical_conditions: string;
   data_sharing_consented_at: Date;
+
+  // ---- Migration 023 ----
+  // Postgres: rich_data_audience[] NOT NULL DEFAULT ARRAY['responder'].
+  // Multi-select audience for rich driver data. Empty array = sharing off.
+  // ['all'] overrides the rest.
+  rich_data_audiences: RichDataAudienceEnum[];
 }
