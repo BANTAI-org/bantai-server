@@ -86,6 +86,7 @@ const makeBrief = (
   call_sign: null,
   rank: 'none',
   unit: null,
+  is_lead: false,
   current_location: null,
   current_distance_meters: null,
   ...overrides,
@@ -122,6 +123,8 @@ const makeRichIncident = (
   updated_at: new Date(),
   driver: null,
   responder: null,
+  // FIX: IncidentEntity requires `claimants` (multi-claim, 023).
+  claimants: [],
   peers: [],
   ...overrides,
 });
@@ -134,6 +137,8 @@ const makeRichEvent = (
     incidentId: incident.id,
     driverId: incident.driver_id,
     claimedById: incident.claimed_by_id,
+    // FIX: IncidentBasePayload requires `claimants`.
+    claimants: incident.claimants ?? [],
     updatedAt: incident.updated_at.toISOString(),
     status: incident.status,
     location: incident.location,
