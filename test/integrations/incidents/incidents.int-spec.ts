@@ -41,6 +41,17 @@ import { EscalationReason } from '../../../src/modules/incidents/enums/escalatio
 import type { CreateIncidentDto } from '../../../src/modules/incidents/dto/create-incident.dto';
 import type { CreateIncidentReportDto } from '../../../src/modules/incidents/dto/create-incident-report.dto';
 
+/**
+ * Real DB + Redis integration tests. `TRUNCATE` needs ACCESS EXCLUSIVE on
+ * every listed table; when a previous test left async work in flight
+ * (wave dispatch, peer dispatch, comms), that work holds a lock on
+ * incident_responder_assignment / incident_dispatch_wave and `TRUNCATE`
+ * blocks until it commits. The default 5 s hook timeout was too tight —
+ * the retry loop in `truncate()` needs more headroom than 5 s to actually
+ * complete its attempts.
+ */
+jest.setTimeout(15_000);
+
 const CC_ID = '11111111-1111-4111-8111-111111111111';
 const DRIVER_ID = '22222222-2222-4222-8222-222222222222';
 const PEER_ID = '33333333-3333-4333-8333-333333333333';
@@ -135,18 +146,52 @@ describe('Incidents Module (integration)', () => {
   });
 
   afterEach(async () => {
-    await new Promise((r) => setTimeout(r, 100));
+    // Wait a bit longer for any in-flight async work (wave dispatch, peer
+    // dispatch, comms) to finish before the next test's TRUNCATE. 100 ms was
+    // too tight under load; 250 ms gives the fire-and-forget listeners a
+    // better shot at committing before we try to grab an exclusive lock.
+    await new Promise((r) => setTimeout(r, 250));
     waves?.onModuleDestroy();
   });
 
   // --- fixtures ----------------------------------------------------------
 
+  /**
+   * TRUNCATE needs ACCESS EXCLUSIVE on every listed table. When a previous
+   * test left async work in flight (wave dispatch, peer dispatch, comms),
+   * that work holds a lock on incident_responder_assignment /
+   * incident_dispatch_wave and TRUNCATE blocks until it commits — which can
+   * exceed the 5 s Jest hook timeout and kill the next test before it even
+   * starts.
+   *
+   * Fix: fail fast on a lock (SET LOCAL lock_timeout) and retry. Bounded per
+   * attempt, so the hook budget stays sane. 55P03 = lock_not_available.
+   * Worst case ≈ 30 × (250 ms wait + ~overhead) + 29 × 100 ms sleep ≈ 10.5 s
+   * — fits inside the 15 s jest.setTimeout above.
+   */
   async function truncate(): Promise<void> {
-    await db.query(
-      `TRUNCATE incident_peer_response, incident_responder_assignment,
-         incident_dispatch_wave, incident_escalation, incident_report,
-         incident CASCADE`,
-    );
+    const maxAttempts = 30;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        await db.withTransaction(async (client) => {
+          await client.query(`SET LOCAL lock_timeout = '250ms'`);
+          await client.query(
+            `TRUNCATE incident_peer_response, incident_responder_assignment,
+               incident_dispatch_wave, incident_escalation, incident_report,
+               incident CASCADE`,
+          );
+        });
+        return;
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        const isLast = attempt === maxAttempts - 1;
+        if (code === '55P03' && !isLast) {
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
+        }
+        throw error;
+      }
+    }
   }
 
   async function unseed(): Promise<void> {
