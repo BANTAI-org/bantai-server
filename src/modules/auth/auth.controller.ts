@@ -106,7 +106,7 @@ export class AuthController {
     return tokens;
   }
   @HttpCode(HttpStatus.OK)
-  @Post('link/google')
+  @Post('google/link')
   @UseGuards(JwtGuard, RolesGuard)
   @Roles(Role.DRIVER)
   @ApiBearerAuth('access-token')
