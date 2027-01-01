@@ -40,7 +40,10 @@ export const Rooms = {
 export interface IncidentBasePayload {
   incidentId: string;
   driverId: string | null;
+  /** Lead claimant (earliest active). Kept for backward compat. */
   claimedById: string | null;
+  /** All active claimants, ordered by claim time. Each carries `is_lead`. */
+  claimants: IncidentResponderBrief[];
   updatedAt: string;
 
   status: IncidentStatus;
@@ -50,6 +53,7 @@ export interface IncidentBasePayload {
   on_scene_at: Date | null;
 
   driver: DriverBrief | null;
+  /** Lead claimant brief (backward compat — same as `claimants[is_lead]`). */
   responder: IncidentResponderBrief | null;
   peers: IncidentPeerBrief[];
 }
@@ -61,7 +65,6 @@ export interface IncidentCreatedEvent extends IncidentBasePayload {
   severity: IncidentSeverity | null;
 }
 
-// 🚨 Fixed ESLint error: Use `type` instead of an empty `interface`
 export type IncidentStatusChangedEvent = IncidentBasePayload;
 
 export interface IncidentVerifiedEvent extends IncidentBasePayload {
@@ -82,7 +85,6 @@ export interface IncidentEscalatedEvent extends IncidentBasePayload {
   reason: EscalationReason;
 }
 
-// 🚨 Fixed TypeScript error: Renamed `status` to `peerStatus`
 export interface IncidentPeerRespondedEvent extends IncidentBasePayload {
   peerDriverId: string;
   peerStatus: PeerResponseStatus;

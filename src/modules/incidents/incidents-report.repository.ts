@@ -76,6 +76,7 @@ interface ReviewDiagnosisRow {
 export interface ReportScope {
   commandCenterId?: string | null;
   reporterId?: string | null;
+  responderId?: string | null;
 }
 
 interface ReportSummaryRow {
@@ -539,6 +540,20 @@ export class IncidentReportRepository {
     if (scope.reporterId) {
       params.push(scope.reporterId);
       conditions.push(`r.assigned_reporter_id = $${params.length}::uuid`);
+    }
+
+    // Responders see reports assigned to them, or for incidents they claimed.
+    // Same rule as IncidentService.getReport.
+    if (scope.responderId) {
+      params.push(scope.responderId);
+      const responder = `$${params.length}::uuid`;
+      conditions.push(
+        `(r.assigned_reporter_id = ${responder}
+          OR EXISTS (SELECT 1 FROM incident_responder_assignment a
+                      WHERE a.incident_id = r.incident_id
+                        AND a.responder_id = ${responder}
+                        AND a.status IN ('CLAIMED','EN_ROUTE','ARRIVED','STOOD_DOWN')))`,
+      );
     }
 
     const reportStatuses =

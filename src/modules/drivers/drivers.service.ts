@@ -166,6 +166,7 @@ export class DriverService {
       vehicle_color: dto.vehicle_color,
       medical_conditions: dto.medical_conditions,
       data_sharing_consented_at: new Date(),
+      rich_data_audiences: dto.rich_data_audiences,
     };
 
     try {

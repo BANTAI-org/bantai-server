@@ -50,7 +50,7 @@ jobs:
         run: npx node-pg-migrate up -m migrations --no-single-transaction
 
       - name: Run migrations down (verify rollbacks)
-        run: npx node-pg-migrate down 999 -m migrations
+        run: npx node-pg-migrate down 999 -m migrations --single-transaction
 
       - name: Run migrations up again (verify re-apply)
         run: npx node-pg-migrate up -m migrations --no-single-transaction

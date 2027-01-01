@@ -43,6 +43,7 @@ import { REDIS_CLIENT } from '../../../src/modules/redis/provider/redis.provider
 import { AuthProviderEnum } from '../../../src/modules/responders/enums/auth-provider.enum';
 import { ServiceProviderEnum } from '../../../src/modules/responders/enums/service-provider.enum';
 import { BloodTypeEnum } from '../../../src/modules/responders/enums/blood-type.enum';
+import { RichDataAudienceEnum } from '../../../src/modules/incidents/enums/rich-data-audience.enum';
 
 /**
  * Integration test: real DriverService + DriverRepository against the real
@@ -790,6 +791,70 @@ describe('Drivers (integration)', () => {
         await sleep(NEGATIVE_WAIT_MS);
         expect(await redis.exists(`pwreset:cooldown:${id}`)).toBe(0);
         jest.restoreAllMocks();
+      });
+    });
+
+    // -------------------------------------------------------------------
+    // Rich data audiences
+    // -------------------------------------------------------------------
+    describe('rich data audiences', () => {
+      const audiencesOf = async (id: string) =>
+        (await service.getDriverProfile(id))?.rich_data_audiences;
+
+      test('defaults to responder when omitted at sign-up', async () => {
+        const { id } = await createDriver();
+
+        expect(await audiencesOf(id)).toEqual([RichDataAudienceEnum.RESPONDER]);
+      });
+
+      test.each([
+        [[]],
+        [[RichDataAudienceEnum.ALL]],
+        [[RichDataAudienceEnum.RESPONDER, RichDataAudienceEnum.PEER]],
+      ])('stores %j chosen at sign-up and returns an array', async (chosen) => {
+        const { id } = await createDriver({ rich_data_audiences: chosen });
+
+        expect(await audiencesOf(id)).toEqual(chosen);
+      });
+
+      test('can be changed, turned off and turned on again', async () => {
+        const { id } = await createDriver();
+
+        for (const chosen of [
+          [RichDataAudienceEnum.PEER],
+          [],
+          [RichDataAudienceEnum.ADMIN, RichDataAudienceEnum.RESPONDER],
+        ]) {
+          const updated = await service.updateProfile(id, {
+            rich_data_audiences: chosen,
+          });
+
+          expect(updated.rich_data_audiences).toEqual(chosen);
+          expect(await audiencesOf(id)).toEqual(chosen);
+        }
+      });
+
+      test('is left alone by an unrelated update', async () => {
+        const { id } = await createDriver({ rich_data_audiences: [] });
+
+        await service.updateProfile(id, { f_name: 'Pedro' });
+
+        expect(await audiencesOf(id)).toEqual([]);
+      });
+
+      test('rejects an unknown value and keeps the previous choice', async () => {
+        jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+        const { id } = await createDriver();
+
+        await expect(
+          service.updateProfile(id, {
+            rich_data_audiences: ['everyone' as RichDataAudienceEnum],
+          }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+
+        expect(await audiencesOf(id)).toEqual([RichDataAudienceEnum.RESPONDER]);
       });
     });
 

@@ -546,6 +546,10 @@ export class WaveDispatchService implements OnModuleInit, OnModuleDestroy {
       incidentId: incident.id,
       driverId: incident.driver_id,
       claimedById: incident.claimed_by_id,
+      // FIX: IncidentBasePayload requires `claimants` (multi-claim, 023).
+      // IncidentEntity carries it (empty array when no active claimants),
+      // but toCreatedEvent was written before that field was added.
+      claimants: incident.claimants ?? [],
       updatedAt: incident.updated_at.toISOString(),
 
       status: incident.status,

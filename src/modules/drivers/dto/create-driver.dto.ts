@@ -2,6 +2,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
+  ArrayUnique,
   Equals,
   IsArray,
   IsEmail,
@@ -22,6 +23,7 @@ import {
 import { AuthProviderEnum } from '../../responders/enums/auth-provider.enum';
 import { ServiceProviderEnum } from '../../responders/enums/service-provider.enum';
 import { BloodTypeEnum } from '../../responders/enums/blood-type.enum';
+import { RichDataAudienceEnum } from '../../incidents/enums/rich-data-audience.enum';
 import { EmergencyContactDto } from './emergency-contact.dto';
 import { ApiProperty } from '@nestjs/swagger';
 
@@ -280,6 +282,24 @@ export class CreateDriverDto {
   @ValidateNested({ each: true })
   @Type(() => EmergencyContactDto)
   emergency_contacts!: EmergencyContactDto[];
+
+  // ---------------------------------------------------------------
+  // Privacy
+  // ---------------------------------------------------------------
+  @ApiProperty({
+    required: false,
+    isArray: true,
+    enum: RichDataAudienceEnum,
+    description:
+      'Audiences allowed to see rich driver data. Empty array = nobody. ' +
+      "'all' overrides the others. Defaults to ['responder'] when omitted.",
+    example: [RichDataAudienceEnum.RESPONDER],
+  })
+  @ValidateIf((dto: CreateDriverDto) => dto.rich_data_audiences !== undefined)
+  @IsArray()
+  @ArrayUnique()
+  @IsEnum(RichDataAudienceEnum, { each: true })
+  rich_data_audiences?: RichDataAudienceEnum[];
 
   @ApiProperty({
     description: 'Affirmative data-sharing consent',
